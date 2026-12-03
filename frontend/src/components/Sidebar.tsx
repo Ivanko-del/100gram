@@ -43,6 +43,7 @@ import { setChatHidden, setChatLocked } from "../data/chat-lock";
 import { useChatLock } from "../context/ChatLockContext";
 import { FREE_PIN_LIMIT, PREMIUM_PIN_LIMIT, SITE_ADMIN_USERNAME, isSiteAdmin } from "../constants";
 import NewChatModal from "./NewChatModal";
+import { stripFormatting } from "../utils/format";
 
 interface SidebarProps {
   chats: ChatSummary[];
@@ -523,7 +524,7 @@ export default function Sidebar({ chats, activeChatId, onChatCreated }: SidebarP
                         <Lock size={13} className="inline-icon" /> Чат заблоковано
                       </>
                     ) : (
-                      chat.lastMessage?.content ?? "Немає повідомлень"
+                      chat.lastMessage ? stripFormatting(chat.lastMessage.content) : "Немає повідомлень"
                     )}
                   </div>
                   {unreadCounts[chat.id] > 0 && chat.id !== activeChatId && (

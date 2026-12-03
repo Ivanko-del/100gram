@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ArrowLeft, Megaphone, Pin, Search, Users, VolumeX, X } from "lucide-react";
 import {
@@ -26,6 +26,11 @@ import MessageBubble from "./MessageBubble";
 import MessageInput from "./MessageInput";
 import MembersListModal from "./MembersListModal";
 import UserProfileModal from "./UserProfileModal";
+import DateSeparator from "./DateSeparator";
+import ScrollToBottomButton from "./ScrollToBottomButton";
+import { findFirstUnreadIndex, formatDayLabel, groupByDay } from "../utils/dateGroups";
+import { stripFormatting } from "../utils/format";
+import "../styles/chatwindow.css";
 
 interface Props {
   chat: ChatSummary;
@@ -34,6 +39,22 @@ interface Props {
 }
 
 const PAGE_SIZE = 60;
+/** within this many px of the bottom counts as "reading the newest" */
+const NEAR_BOTTOM_PX = 200;
+/** how far the history may be auto-extended to reach the first unread */
+const MAX_UNREAD_PAGE = 300;
+/** room left above the unread divider for the sticky date pill */
+const UNREAD_TOP_GAP = 52;
+
+/** The reader's read marker, but only while the chat actually has news -
+ * captured once per opened chat, before opening it moves the marker. */
+function captureReadAt(chat: ChatSummary, myUid: string | undefined): string | null {
+  return myUid && isUnread(chat, myUid) ? chat.readBy[myUid] ?? null : null;
+}
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+}
 
 export default function ChatWindow({ chat, chats = [] }: Props) {
   const { user } = useAuth();
@@ -44,19 +65,41 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   const [showMembers, setShowMembers] = useState(false);
   const [profileUid, setProfileUid] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
-  const bottomRef = useRef<HTMLDivElement>(null);
   const [pageSize, setPageSize] = useState(PAGE_SIZE);
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [forwardMsg, setForwardMsg] = useState<ChatMessage | null>(null);
   const [highlightId, setHighlightId] = useState<string | null>(null);
-  const loadingOlder = useRef(false);
   const sentAt = useRef<number[]>([]);
   const messageListRef = useRef<HTMLDivElement>(null);
-  // true until the freshly-opened chat has landed on its newest message -
-  // drives an instant jump instead of an animated smooth-scroll
+  // true until the freshly-opened chat has landed on its newest message (or
+  // its unread divider) - drives an instant jump instead of a smooth-scroll
   const freshOpen = useRef(true);
+  // Scroll bookkeeping, updated from the list's scroll events. Read inside
+  // the messages layout-effect, i.e. *before* the new content is measured,
+  // so "was the reader at the bottom?" isn't skewed by what just arrived.
+  const nearBottom = useRef(true);
+  const distFromBottom = useRef(0);
+  // a programmatic smooth-scroll is in flight: its intermediate scroll
+  // events must not be mistaken for the reader scrolling up
+  const autoScrollUntil = useRef(0);
+  const lastSeen = useRef<{ id: string; createdAt: string } | null>(null);
+  // set by "Показати раніше": the message to keep visually in place once
+  // the older page is prepended above it
+  const olderAnchor = useRef<{ id: string; top: number; at: number } | null>(null);
+  const unreadDividerRef = useRef<HTMLDivElement>(null);
+  const [newCount, setNewCount] = useState(0);
+  const [showJump, setShowJump] = useState(false);
+  // The read marker as it was when this chat was opened. Opening the chat
+  // marks it read right away, so the live chat.readBy can't be used - the
+  // divider would vanish (or jump) as soon as that write comes back.
+  const [unreadMarker, setUnreadMarker] = useState(() => ({ chatId: chat.id, readAt: captureReadAt(chat, user?.id) }));
+  let unreadReadAt = unreadMarker.readAt;
+  if (unreadMarker.chatId !== chat.id) {
+    unreadReadAt = captureReadAt(chat, user?.id);
+    setUnreadMarker({ chatId: chat.id, readAt: unreadReadAt });
+  }
 
   // a different chat: start from a clean slate
   useEffect(() => {
@@ -67,7 +110,13 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
     setReplyTo(null);
     setSearchOpen(false);
     setSearchQuery("");
+    setNewCount(0);
+    setShowJump(false);
     freshOpen.current = true;
+    nearBottom.current = true;
+    distFromBottom.current = 0;
+    lastSeen.current = null;
+    olderAnchor.current = null;
   }, [chat.id]);
 
   // live view of the newest `pageSize` messages
@@ -104,38 +153,146 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chat.id, chat.lastMessage?.createdAt, chat.readBy[user?.id ?? ""], user?.id]);
 
-  useEffect(() => {
-    // loading older history must not yank the view down to the newest message
-    if (loadingOlder.current) {
-      loadingOlder.current = false;
+  function updateScrollState() {
+    const list = messageListRef.current;
+    if (!list) return;
+    const dist = list.scrollHeight - list.scrollTop - list.clientHeight;
+    distFromBottom.current = dist;
+    nearBottom.current = dist < NEAR_BOTTOM_PX || Date.now() < autoScrollUntil.current;
+    if (dist < NEAR_BOTTOM_PX) setNewCount(0);
+    setShowJump(dist > Math.max(list.clientHeight, NEAR_BOTTOM_PX));
+  }
+
+  function scrollToBottom(smooth: boolean) {
+    const list = messageListRef.current;
+    if (!list) return;
+    const animate = smooth && !prefersReducedMotion();
+    autoScrollUntil.current = animate ? Date.now() + 900 : 0;
+    nearBottom.current = true;
+    distFromBottom.current = 0;
+    list.scrollTo({ top: list.scrollHeight, behavior: animate ? "smooth" : "auto" });
+  }
+
+  // Runs before paint on every snapshot, so position fixes never flash.
+  useLayoutEffect(() => {
+    const list = messageListRef.current;
+    if (!list) return;
+    const myUid = user?.id;
+    const last = messages[messages.length - 1];
+    const prevLast = lastSeen.current;
+    lastSeen.current = last ? { id: last.id, createdAt: last.createdAt } : null;
+
+    // 1. Freshly opened chat: land on the unread divider if there is news,
+    //    otherwise on the newest message - instantly, no animation.
+    if (freshOpen.current) {
+      if (messages.length === 0) return;
+      const firstUnread = findFirstUnreadIndex(messages, unreadReadAt, myUid);
+      if (firstUnread === 0 && messages.length >= pageSize && pageSize < MAX_UNREAD_PAGE) {
+        // every loaded message is unread - the real first one is further
+        // back, so pull more history before deciding where to land
+        setPageSize(Math.min(MAX_UNREAD_PAGE, pageSize * 2));
+        return;
+      }
+      freshOpen.current = false;
+      const divider = unreadDividerRef.current;
+      if (firstUnread >= 0 && divider) {
+        const offset = divider.getBoundingClientRect().top - list.getBoundingClientRect().top;
+        list.scrollTop = Math.max(0, list.scrollTop + offset - UNREAD_TOP_GAP);
+        updateScrollState();
+        if (!nearBottom.current) {
+          setNewCount(messages.slice(firstUnread).filter((m) => m.sender.id !== myUid).length);
+        }
+      } else {
+        scrollToBottom(false);
+      }
       return;
     }
-    // Depends on the `messages` array identity (not `.length`) - Firestore
-    // hands us a new array on every snapshot, so switching to a different
-    // chat that happens to load the same number of messages still scrolls.
-    const isFreshOpen = freshOpen.current;
-    if (messages.length > 0) freshOpen.current = false;
-    bottomRef.current?.scrollIntoView({ behavior: isFreshOpen ? "auto" : "smooth" });
+
+    // 2. "Показати раніше" prepended older history: keep the message that
+    //    was on top exactly where it was (also covers browsers without
+    //    native scroll anchoring, e.g. Safari).
+    const anchor = olderAnchor.current;
+    if (anchor) {
+      if (Date.now() - anchor.at > 5000) {
+        olderAnchor.current = null;
+      } else {
+        const el = document.getElementById(`msg-${anchor.id}`);
+        if (el) list.scrollTop += el.getBoundingClientRect().top - anchor.top;
+        if (messages[0]?.id !== anchor.id || messages.length < pageSize) olderAnchor.current = null;
+        updateScrollState();
+        return;
+      }
+    }
+
+    if (!last) return;
+
+    // 3. What's new at the bottom since the last snapshot? (edits,
+    //    reactions and votes produce a new array with the same last message)
+    let appended: ChatMessage[] = [];
+    if (prevLast && prevLast.id !== last.id) {
+      const idx = messages.findIndex((m) => m.id === prevLast.id);
+      appended = idx >= 0 ? messages.slice(idx + 1) : messages.filter((m) => m.createdAt > prevLast.createdAt);
+    }
+    const searching = searchQuery.trim() !== "";
+
+    if (appended.some((m) => m.sender.id === myUid)) {
+      // my own message always brings me down to it
+      scrollToBottom(true);
+      setNewCount(0);
+    } else if (appended.length > 0) {
+      if (nearBottom.current && !searching) {
+        scrollToBottom(true);
+      } else {
+        // reading history - don't yank, just count them on the jump button
+        setNewCount((n) => n + appended.length);
+      }
+    } else if (distFromBottom.current < 30 && !searching) {
+      // an in-place change (reaction, poll vote, edit) grew a message while
+      // sitting right at the bottom - stay glued to it
+      list.scrollTop = list.scrollHeight;
+    }
+    // Deliberately keyed on the `messages` array identity only - Firestore
+    // hands us a new array on every snapshot; everything else read here is
+    // this render's value.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages]);
 
   useEffect(() => {
-    // A photo lower in the list can still be loading when we land on the
-    // newest message; once it decodes it grows the page and leaves the view
-    // short of the real bottom, so snap back down whenever one finishes.
+    // A photo can still be loading when we land on the newest message; once
+    // it decodes it grows the page and leaves the view short of the real
+    // bottom, so snap back down whenever one finishes. Uses the position
+    // from *before* the image grew - measuring now would already be skewed.
     const list = messageListRef.current;
     if (!list) return;
-    function isNearBottom() {
-      if (!list) return true;
-      return list.scrollHeight - list.scrollTop - list.clientHeight < 200;
-    }
     function onImageLoad(e: Event) {
-      if ((e.target as HTMLElement).tagName === "IMG" && isNearBottom()) {
-        bottomRef.current?.scrollIntoView({ behavior: "auto" });
+      if ((e.target as HTMLElement).tagName === "IMG" && nearBottom.current && !freshOpen.current) {
+        list!.scrollTop = list!.scrollHeight;
+        distFromBottom.current = 0;
       }
     }
     list.addEventListener("load", onImageLoad, true);
     return () => list.removeEventListener("load", onImageLoad, true);
   }, [chat.id]);
+
+  // Escape: close the in-chat search first, then drop a pending reply.
+  // Leaves it alone while a modal / photo viewer is open (they own Escape).
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (showMembers || profileUid || forwardMsg) return;
+      if (document.querySelector(".modal-overlay, .lightbox-overlay, .drawer-overlay")) return;
+      if (searchOpen) {
+        e.preventDefault();
+        setSearchOpen(false);
+        setSearchQuery("");
+      } else if (replyTo) {
+        e.preventDefault();
+        setReplyTo(null);
+      }
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [searchOpen, replyTo, showMembers, profileUid, forwardMsg]);
 
   useEffect(() => {
     return () => {
@@ -172,6 +329,7 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   function sendMessage(content: string) {
     if (!user || tooFast()) return;
     setSendError(null);
+    clearUnreadDivider();
     const reply = replyTo
       ? {
           id: replyTo.id,
@@ -217,19 +375,34 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   }
 
   function loadOlder() {
-    loadingOlder.current = true;
+    const first = messages[0];
+    const el = first && document.getElementById(`msg-${first.id}`);
+    olderAnchor.current = el ? { id: first.id, top: el.getBoundingClientRect().top, at: Date.now() } : null;
     setPageSize((n) => n + PAGE_SIZE);
+  }
+
+  function jumpToBottom() {
+    scrollToBottom(true);
+    setNewCount(0);
+  }
+
+  // Replying (Telegram-like): once I've written something, the
+  // "unread" bar has done its job.
+  function clearUnreadDivider() {
+    if (unreadReadAt) setUnreadMarker({ chatId: chat.id, readAt: null });
   }
 
   function sendImage(url: string) {
     if (!user || tooFast()) return;
     setSendError(null);
+    clearUnreadDivider();
     sendMessageApi(chat.id, user, url, "image").catch((err) => setSendError(describeSendError(err)));
   }
 
   function sendPoll(question: string, options: string[]) {
     if (!user || tooFast()) return;
     setSendError(null);
+    clearUnreadDivider();
     sendMessageApi(chat.id, user, question, "poll", { poll: { question, options } }).catch((err) =>
       setSendError(describeSendError(err))
     );
@@ -277,6 +450,10 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   const query = searchQuery.trim().toLowerCase();
   const shownMessages = query ? messages.filter((m) => m.type === "text" && m.content.toLowerCase().includes(query)) : messages;
   const hasMore = messages.length >= pageSize && !query;
+  const firstUnreadIdx = findFirstUnreadIndex(messages, unreadReadAt, user?.id);
+  const unreadDividerId = firstUnreadIdx >= 0 && !query ? messages[firstUnreadIdx].id : null;
+  const dayGroups = groupByDay(shownMessages.map((m, i) => ({ m, prev: shownMessages[i - 1], createdAt: m.createdAt })));
+  const now = new Date();
   const targets = chats.filter((c) => c.id !== chat.id && (!c.isChannel || (user && c.adminUids.includes(user.id))));
 
   const isGroup = chat.isGroup;
@@ -338,7 +515,7 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
                 ? "Фото"
                 : pinnedMessage.type === "poll"
                   ? pinnedMessage.poll?.question ?? "Опитування"
-                  : pinnedMessage.content
+                  : stripFormatting(pinnedMessage.content)
               : "Закріплене повідомлення"}
           </span>
           {canPin && (
@@ -383,48 +560,62 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
       )}
       {profileUid && <UserProfileModal uid={profileUid} onClose={() => setProfileUid(null)} />}
 
-      <div className="message-list" ref={messageListRef}>
-        {loading && <div className="empty-hint">Завантаження повідомлень…</div>}
-        {!loading && messages.length === 0 && (
-          <div className="empty-hint">
-            {isChannel ? (canPost ? "Опублікуй перший допис 📢" : "Тут поки що немає дописів") : "Напишіть перше повідомлення 👋"}
-          </div>
-        )}
-        {hasMore && (
-          <button type="button" className="btn-ghost load-older" onClick={loadOlder}>
-            Показати раніше
-          </button>
-        )}
-        {shownMessages.map((m, idx) => {
-          const prev = shownMessages[idx - 1];
-          const showSender = isGroup && !isChannel && (!prev || prev.sender.id !== m.sender.id);
-          const isOwn = m.sender.id === user?.id;
-          return (
-            <MessageBubble
-              key={m.id}
-              message={m}
-              isOwn={isOwn}
-              showSender={showSender}
-              canDelete={isOwn || isAppAdmin}
-              onDelete={handleDelete}
-              myUid={user?.id}
-              isPremium={user?.isPremium}
-              onReact={handleReact}
-              onReply={canPost ? setReplyTo : undefined}
-              onEdit={handleEdit}
-              onForward={setForwardMsg}
-              onJump={jumpTo}
-              highlight={highlightId === m.id}
-              peerReadAt={!isGroup && !chat.isSaved && chat.peerId ? chat.readBy[chat.peerId] ?? null : undefined}
-              onVote={handleVote}
-              canPin={canPin}
-              isPinned={chat.pinnedMessageId === m.id}
-              onPin={handlePin}
-              onUnpin={handleUnpin}
-            />
-          );
-        })}
-        <div ref={bottomRef} />
+      <div className="message-list-wrap">
+        <div className="message-list" ref={messageListRef} onScroll={updateScrollState}>
+          {loading && <div className="empty-hint">Завантаження повідомлень…</div>}
+          {!loading && messages.length === 0 && (
+            <div className="empty-hint">
+              {isChannel ? (canPost ? "Опублікуй перший допис 📢" : "Тут поки що немає дописів") : "Напишіть перше повідомлення 👋"}
+            </div>
+          )}
+          {hasMore && (
+            <button type="button" className="btn-ghost load-older" onClick={loadOlder}>
+              Показати раніше
+            </button>
+          )}
+          {dayGroups.map((group) => (
+            <div className="date-group" key={group.key}>
+              <DateSeparator label={formatDayLabel(group.date, now)} />
+              {group.items.map(({ m, prev }, i) => {
+                const isUnreadStart = m.id === unreadDividerId;
+                // the sender's name shows again after a day break or the unread bar
+                const showSender = isGroup && !isChannel && (!prev || i === 0 || isUnreadStart || prev.sender.id !== m.sender.id);
+                const isOwn = m.sender.id === user?.id;
+                return (
+                  <Fragment key={m.id}>
+                    {isUnreadStart && (
+                      <div className="unread-divider" ref={unreadDividerRef} role="separator">
+                        <span>Непрочитані повідомлення</span>
+                      </div>
+                    )}
+                    <MessageBubble
+                      message={m}
+                      isOwn={isOwn}
+                      showSender={showSender}
+                      canDelete={isOwn || isAppAdmin}
+                      onDelete={handleDelete}
+                      myUid={user?.id}
+                      isPremium={user?.isPremium}
+                      onReact={handleReact}
+                      onReply={canPost ? setReplyTo : undefined}
+                      onEdit={handleEdit}
+                      onForward={setForwardMsg}
+                      onJump={jumpTo}
+                      highlight={highlightId === m.id}
+                      peerReadAt={!isGroup && !chat.isSaved && chat.peerId ? chat.readBy[chat.peerId] ?? null : undefined}
+                      onVote={handleVote}
+                      canPin={canPin}
+                      isPinned={chat.pinnedMessageId === m.id}
+                      onPin={handlePin}
+                      onUnpin={handleUnpin}
+                    />
+                  </Fragment>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+        {(showJump || newCount > 0) && <ScrollToBottomButton count={newCount} onClick={jumpToBottom} />}
       </div>
 
       {sendError && <div className="auth-error chat-send-error">{sendError}</div>}
@@ -436,7 +627,7 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
           <div className="reply-bar-body">
             <span className="reply-bar-name">Відповідь для {replyTo.sender.displayName}</span>
             <span className="reply-bar-text">
-              {replyTo.type === "image" ? "Фото" : replyTo.type === "poll" ? replyTo.content : replyTo.content}
+              {replyTo.type === "image" ? "Фото" : replyTo.type === "poll" ? replyTo.content : stripFormatting(replyTo.content)}
             </span>
           </div>
           <button type="button" className="icon-btn" onClick={() => setReplyTo(null)} aria-label="Скасувати відповідь">
@@ -453,7 +644,7 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
           </button>
         </div>
       ) : canPost ? (
-        <MessageInput onSend={sendMessage} onSendImage={sendImage} onSendPoll={sendPoll} onTyping={handleTyping} disabled={!user} />
+        <MessageInput draftKey={chat.id} onSend={sendMessage} onSendImage={sendImage} onSendPoll={sendPoll} onTyping={handleTyping} disabled={!user} />
       ) : muted ? (
         <div className="channel-readonly-note">
           <VolumeX size={14} className="inline-icon" /> Тебе заглушено {chat.mutedUids.includes(user?.id ?? "") ? "в цьому чаті" : ""}
