@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  clearAllDrafts,
   clearDraft,
+  draftKeyFor,
   DRAFT_SAVE_DELAY_MS,
   flushAllDrafts,
   flushDraft,
@@ -125,5 +127,36 @@ describe("drafts", () => {
     scheduleDraftSave("", "текст");
     expect(getDraft("")).toBe("");
     expect(store.length).toBe(0);
+  });
+});
+
+describe("per-account drafts", () => {
+  it("keeps two accounts' drafts for the same chat apart", () => {
+    setDraft(draftKeyFor("alice", "chat1"), "від Аліси");
+    expect(getDraft(draftKeyFor("bob", "chat1"))).toBe("");
+    expect(getDraft(draftKeyFor("alice", "chat1"))).toBe("від Аліси");
+  });
+
+  it("does not read old drafts saved under the bare chat id", () => {
+    store.setItem("stogram_draft:chat1", "старий");
+    expect(getDraft(draftKeyFor("bob", "chat1"))).toBe("");
+  });
+
+  it("clearAllDrafts wipes saved, legacy and pending drafts but nothing else", () => {
+    setDraft(draftKeyFor("alice", "c1"), "раз");
+    store.setItem("stogram_draft:c2", "легасі");
+    store.setItem("stogram_theme", "dark");
+    scheduleDraftSave(draftKeyFor("alice", "c3"), "ще не збережено");
+    clearAllDrafts();
+    vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS * 2);
+    expect(getDraft(draftKeyFor("alice", "c1"))).toBe("");
+    expect(getDraft(draftKeyFor("alice", "c3"))).toBe("");
+    expect(store.getItem("stogram_draft:c2")).toBeNull();
+    expect(store.getItem("stogram_theme")).toBe("dark");
+  });
+
+  it("clearAllDrafts never throws without storage", () => {
+    vi.stubGlobal("localStorage", undefined);
+    expect(() => clearAllDrafts()).not.toThrow();
   });
 });

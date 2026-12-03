@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { FormatNode, parseFormatting, renderFormatted, stripFormatting } from "./format";
+import { FormatNode, MAX_FORMAT_LENGTH, parseFormatting, renderFormatted, stripFormatting } from "./format";
 
 const t = (text: string): FormatNode => ({ type: "text", text });
 const html = (text: string) => renderToStaticMarkup(<>{renderFormatted(text)}</>);
@@ -260,7 +260,7 @@ describe("renderFormatted", () => {
 
 describe("parseFormatting - robustness", () => {
   it("handles many unmatched markers quickly", () => {
-    const src = "**a ~~b ||c __d ".repeat(1000);
+    const src = "**a ~~b ||c __d ".repeat(300);
     const started = Date.now();
     const out = parseFormatting(src);
     expect(Date.now() - started).toBeLessThan(1000);
@@ -273,5 +273,76 @@ describe("parseFormatting - robustness", () => {
       t("рядок 1\n"),
       { type: "bold", children: [t("рядок 2")] },
     ]);
+  });
+});
+
+describe("parseFormatting - performance (pathological input)", () => {
+  // Inputs just under the formatting cap that used to be quadratic: the URL
+  // trailing-punctuation trim and the opener -> closer search.
+  const LIMIT_MS = 50;
+  const fill = (unit: string, prefix = "", suffix = "") =>
+    prefix + unit.repeat(Math.floor((MAX_FORMAT_LENGTH - prefix.length - suffix.length) / unit.length)) + suffix;
+
+  const cases: [string, string][] = [
+    ["URL followed by a long run of dots", fill(".", "https://x.com/", "a")],
+    ["URL ending in a long run of trailing punctuation", fill(".", "https://x.com/a")],
+    ["URL ending in a long run of closing markers", fill("*_", "https://x.com/a")],
+    ["unmatched bold openers", fill("**a ")],
+    ["unmatched mixed openers", fill("**a ~~b ||c __d _e ")],
+    ["a wall of spoiler markers", fill("||")],
+    ["a wall of underscores", fill("_")],
+    ["openers with a single closer at the very end", fill("**a ", "", "b**")],
+    ["many tiny pairs", fill("**a** ")],
+    ["backticks", fill("`")],
+    ["unterminated code block openers", fill("``` a ")],
+    ["deep nesting", "**a __b ~~c ||d ".repeat(150) + " e|| f~~ g__ h**".repeat(150)],
+    ["many mentions and urls", fill("@ivan_x https://a.b/c ")],
+  ];
+
+  it.each(cases)("%s parses in under 50ms", (_name, src) => {
+    expect(src.length).toBeLessThanOrEqual(MAX_FORMAT_LENGTH);
+    parseFormatting(src.slice(0, 200)); // warm up the JIT
+    const started = performance.now();
+    parseFormatting(src);
+    stripFormatting(src);
+    expect(performance.now() - started).toBeLessThan(LIMIT_MS);
+  });
+
+  it("returns text over the cap as-is, without parsing", () => {
+    const src = "**a** ".repeat(20000);
+    const started = performance.now();
+    expect(parseFormatting(src)).toEqual([t(src)]);
+    expect(performance.now() - started).toBeLessThan(LIMIT_MS);
+  });
+
+  it("still trims a long run of trailing punctuation off a URL", () => {
+    const src = "https://x.com/a" + ".".repeat(1000);
+    expect(parseFormatting(src)).toEqual([
+      { type: "link", text: "https://x.com/a", href: "https://x.com/a" },
+      t(".".repeat(1000)),
+    ]);
+  });
+
+  it("pairs each opener with its nearest closer, as before", () => {
+    // the second `**` can't close (space before it) and finds no closer
+    // inside the outer pair, so it stays literal
+    expect(parseFormatting("**a **b** c**")).toEqual([{ type: "bold", children: [t("a **b")] }, t(" c**")]);
+  });
+});
+
+describe("parseFormatting - untrusted input", () => {
+  it.each([undefined, null, 5, {}, ["**a**"]])("treats non-string %j as empty", (v) => {
+    expect(parseFormatting(v as unknown as string)).toEqual([]);
+    expect(stripFormatting(v as unknown as string)).toBe("");
+    expect(renderFormatted(v as unknown as string)).toBeNull();
+  });
+});
+
+describe("spoiler accessibility", () => {
+  it("renders a labelled, collapsed toggle", () => {
+    const out = html("||таємниця||");
+    expect(out).toContain('role="button"');
+    expect(out).toContain('aria-expanded="false"');
+    expect(out).toContain('aria-label="Спойлер - натисни, щоб показати"');
   });
 });

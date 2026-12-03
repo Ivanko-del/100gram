@@ -111,3 +111,14 @@ describe("messagesWord", () => {
     ]);
   });
 });
+
+describe("selectionCopyText - untrusted content", () => {
+  it("skips text messages whose content isn't a string", () => {
+    expect(
+      selectionCopyText([
+        { type: "text", content: 5 as unknown as string },
+        { type: "text", content: "ok" },
+      ])
+    ).toBe("ok");
+  });
+});

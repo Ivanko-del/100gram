@@ -19,7 +19,7 @@ export function orderSelected<T extends Pick<ChatMessage, "id">>(messages: reado
  * separated by a blank line. Empty string when nothing is copyable. */
 export function selectionCopyText(messages: readonly Pick<ChatMessage, "type" | "content">[]): string {
   return messages
-    .filter((m) => m.type === "text" && m.content.trim() !== "")
+    .filter((m) => m.type === "text" && typeof m.content === "string" && m.content.trim() !== "")
     .map((m) => m.content)
     .join("\n\n");
 }

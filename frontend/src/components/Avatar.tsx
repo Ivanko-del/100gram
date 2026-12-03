@@ -16,7 +16,9 @@ interface AvatarProps {
 export default function Avatar({ name, color, photoUrl, size = 44, isPremium, tier: rawTier, icon }: AvatarProps) {
   // memberProfiles copies stored in chats can still carry a removed tier name
   const tier = rawTier ? parseTier(rawTier) : null;
-  const initials = name
+  // chat/profile names come from Firestore: never assume a string
+  const safeName = typeof name === "string" ? name : "";
+  const initials = safeName
     .trim()
     .split(/\s+/)
     .slice(0, 2)
@@ -35,7 +37,7 @@ export default function Avatar({ name, color, photoUrl, size = 44, isPremium, ti
           {icon}
         </div>
       ) : photoUrl ? (
-        <img className="avatar avatar-photo" src={photoUrl} alt={name} style={{ width: size, height: size }} />
+        <img className="avatar avatar-photo" src={photoUrl} alt={safeName} style={{ width: size, height: size }} />
       ) : (
         <div className="avatar" style={{ backgroundColor: color, width: size, height: size, fontSize: size * 0.4 }}>
           {initials || "?"}

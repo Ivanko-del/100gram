@@ -4043,3 +4043,27 @@ summary:focus-visible {
 
 
 
+
+/* Local error-boundary fallbacks: one malformed chat / message / tab shows
+   this instead of taking the whole app down. */
+.render-fallback {
+  margin: 4px 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--text-secondary);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-style: italic;
+}
+
+.render-fallback-pane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+  color: var(--text-secondary);
+}

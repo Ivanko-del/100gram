@@ -17,15 +17,21 @@ import { MAX_VOICE_SECONDS, formatVoiceTime } from "../utils/voice";
 import { isEnterSends } from "../utils/prefs";
 import { clearDraft, flushAllDrafts, getDraft, scheduleDraftSave, setDraft } from "../utils/drafts";
 import { MAX_MESSAGE_LENGTH, MAX_POLL_OPTIONS, MIN_POLL_OPTIONS } from "../constants";
+import { SEND_RATE_MAX } from "../utils/rateLimit";
 import "../styles/composer.css";
 
+/** The send callbacks may return `false` when the parent refused the send
+ * (e.g. the anti-flood limit): the composer then keeps the text, draft or
+ * form instead of clearing it. */
+type SendResult = boolean | void;
+
 interface Props {
-  onSend: (content: string) => void;
-  onSendImage: (url: string) => void;
-  onSendPoll?: (question: string, options: string[]) => void;
+  onSend: (content: string) => SendResult;
+  onSendImage: (url: string) => SendResult;
+  onSendPoll?: (question: string, options: string[]) => SendResult;
   /** a finished voice recording (base64 data URL + whole seconds); the mic
    * button shows only when this is given */
-  onSendVoice?: (dataUrl: string, durationSec: number) => void;
+  onSendVoice?: (dataUrl: string, durationSec: number) => SendResult;
   onTyping: (isTyping: boolean) => void;
   disabled?: boolean;
   /** Identifies the chat whose unsent text should be kept as a draft
@@ -35,8 +41,10 @@ interface Props {
 }
 
 const MAX_TEXTAREA_HEIGHT = 140;
-/** Upper bound for one paste / drop, so a stray folder drag can't flood the chat. */
-const MAX_IMAGES_PER_BATCH = 10;
+/** Upper bound for one paste / drop, so a stray folder drag can't flood the
+ * chat. Never above the chat's anti-flood limit, or the tail of a batch
+ * would be silently dropped. */
+const MAX_IMAGES_PER_BATCH = SEND_RATE_MAX;
 
 /** All files carried by a clipboard / drag payload. Some browsers expose
  * pasted screenshots only via `items`, not `files`. */
@@ -160,7 +168,8 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onSendVo
       setMediaError(`Повідомлення задовге (максимум ${MAX_MESSAGE_LENGTH} символів)`);
       return;
     }
-    onSend(trimmed);
+    // refused (too fast): keep the text and its draft so nothing is lost
+    if (onSend(trimmed) === false) return;
     setValue("");
     if (draftKey) clearDraft(draftKey);
     onTyping(false);
@@ -191,11 +200,17 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onSendVo
     setMediaError(null);
     setUploadingPhoto(true);
     try {
-      for (const file of images.slice(0, MAX_IMAGES_PER_BATCH)) {
+      const batch = images.slice(0, MAX_IMAGES_PER_BATCH);
+      let sent = 0;
+      for (const file of batch) {
         const dataUrl = await compressMessagePhoto(file);
-        onSendImage(dataUrl);
+        if (onSendImage(dataUrl) === false) break;
+        sent++;
       }
-      if (images.length > MAX_IMAGES_PER_BATCH) {
+      if (sent < batch.length) {
+        // the chat refused the rest (anti-flood) - say so instead of dropping silently
+        if (sent > 0) setMediaError(`Надіслано ${sent} з ${images.length} зображень — решту надішли трохи згодом`);
+      } else if (images.length > MAX_IMAGES_PER_BATCH) {
         setMediaError(`Надіслано лише перші ${MAX_IMAGES_PER_BATCH} зображень`);
       }
     } catch (err) {
@@ -273,7 +288,7 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onSendVo
       return;
     }
     setMediaError(null);
-    onSendImage(url);
+    if (onSendImage(url) === false) return;
     setGifUrl("");
     setShowGifInput(false);
     focusInput();
@@ -298,7 +313,7 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onSendVo
       return;
     }
     setMediaError(null);
-    onSendPoll?.(question, options);
+    if (onSendPoll?.(question, options) === false) return;
     closePollForm();
     focusInput();
   }

@@ -1,5 +1,7 @@
+import { useEffect, useRef } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { useAuth } from "./context/AuthContext";
+import { clearAllDrafts } from "./utils/drafts";
 import Login from "./pages/Login";
 import Register from "./pages/Register";
 import ChatPage from "./pages/ChatPage";
@@ -24,7 +26,23 @@ function PublicRoute({ children }: { children: JSX.Element }) {
   return children;
 }
 
+/** Signing out (or switching account) wipes this device's unsent drafts, so
+ * the next person on a shared device never sees them. Runs after the chat
+ * window has unmounted and saved its last draft, so that one goes too. */
+function useClearDraftsOnSignOut() {
+  // keyed on the loaded profile (not the auth uid): the chat window - and
+  // its composer's unmount save - goes away in the same render as `user`
+  const { user } = useAuth();
+  const uid = user?.id ?? null;
+  const prevUid = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevUid.current && prevUid.current !== uid) clearAllDrafts();
+    prevUid.current = uid;
+  }, [uid]);
+}
+
 export default function App() {
+  useClearDraftsOnSignOut();
   return (
     <Routes>
       <Route

@@ -96,6 +96,8 @@ import FoldersTab from "./settings/FoldersTab";
 import { FaqTab, FeaturesTab, PolicyTab } from "./settings/InfoTabs";
 import NotificationsTab from "./settings/NotificationsTab";
 import PowerTab from "./settings/PowerTab";
+import ErrorBoundary from "../components/ErrorBoundary";
+import { describeTx } from "../utils/walletTx";
 import {
   Accent,
   ChatBackground,
@@ -255,21 +257,29 @@ export default function SettingsPage() {
         <button className="mobile-back-btn settings-mobile-back" onClick={() => setTabOpened(false)}>
           <ArrowLeft size={16} className="inline-icon" /> Налаштування
         </button>
-        {tab === "profile" && <ProfileTab user={user} />}
-        {tab === "appearance" && <AppearanceTab user={user} />}
-        {tab === "chats" && <ChatsTab />}
-        {tab === "notifications" && <NotificationsTab user={user} />}
-        {tab === "data" && <DataTab />}
-        {tab === "folders" && <FoldersTab user={user} />}
-        {tab === "power" && <PowerTab />}
-        {tab === "faq" && <FaqTab />}
-        {tab === "features" && <FeaturesTab />}
-        {tab === "policy" && <PolicyTab />}
-        {tab === "privacy" && <PrivacyTab user={user} />}
-        {tab === "wallet" && <WalletTab user={user} />}
-        {tab === "premium" && <PremiumTab user={user} />}
-        {tab === "account" && <AccountTab user={user} />}
-        {tab === "reports" && isStaff(user.username, user.siteRole) && <ReportsTab />}
+        {/* a malformed doc behind one tab breaks only that tab, not the app;
+            switching tabs retries */}
+        <ErrorBoundary
+          label={`settings: ${tab}`}
+          resetKeys={[tab, user]}
+          fallback={<div className="render-fallback" role="note">Не вдалося показати цей розділ</div>}
+        >
+          {tab === "profile" && <ProfileTab user={user} />}
+          {tab === "appearance" && <AppearanceTab user={user} />}
+          {tab === "chats" && <ChatsTab />}
+          {tab === "notifications" && <NotificationsTab user={user} />}
+          {tab === "data" && <DataTab />}
+          {tab === "folders" && <FoldersTab user={user} />}
+          {tab === "power" && <PowerTab />}
+          {tab === "faq" && <FaqTab />}
+          {tab === "features" && <FeaturesTab />}
+          {tab === "policy" && <PolicyTab />}
+          {tab === "privacy" && <PrivacyTab user={user} />}
+          {tab === "wallet" && <WalletTab user={user} />}
+          {tab === "premium" && <PremiumTab user={user} />}
+          {tab === "account" && <AccountTab user={user} />}
+          {tab === "reports" && isStaff(user.username, user.siteRole) && <ReportsTab />}
+        </ErrorBoundary>
       </main>
     </div>
   );
@@ -1092,39 +1102,25 @@ function WalletTab({ user }: TabProps) {
       </button>
       <div className="tx-list">
         {historyOpen && transactions.length === 0 && <div className="empty-hint">Ще немає транзакцій</div>}
-        {(historyOpen ? transactions : []).map((t) => (
-          <div key={t.id} className="tx-row">
-            <div className="tx-icon">
-              {t.type.startsWith("premium_purchase")
-                ? "⭐"
-                : t.type === "welcome_bonus"
-                  ? "🎁"
-                  : t.type !== "transfer"
-                    ? "💳"
-                    : t.direction === "in"
-                      ? "⬇️"
-                      : "⬆️"}
-            </div>
-            <div className="tx-body">
-              <div className="tx-title">
-                {t.type === "welcome_bonus"
-                  ? "Вітальний бонус"
-                  : t.type !== "transfer"
-                    ? t.note ?? "Покупка преміум"
-                    : t.direction === "in"
-                      ? `Від @${t.counterparty.username}`
-                      : `Для @${t.counterparty.username}`}
+        {(historyOpen ? transactions : []).map((t) => {
+          const view = describeTx(t);
+          const date = new Date(t.createdAt);
+          return (
+            <div key={t.id} className="tx-row">
+              <div className="tx-icon">{view.icon}</div>
+              <div className="tx-body">
+                <div className="tx-title">{view.title}</div>
+                <div className="tx-date">{Number.isNaN(date.getTime()) ? "" : date.toLocaleString("uk-UA")}</div>
               </div>
-              <div className="tx-date">{new Date(t.createdAt).toLocaleString("uk-UA")}</div>
+              {view.amount !== 0 && (
+                <div className={`tx-amount ${view.amount >= 0 ? "positive" : "negative"}`}>
+                  {view.amount >= 0 ? "+" : ""}
+                  {view.amount}
+                </div>
+              )}
             </div>
-            {t.amount !== 0 && (
-              <div className={`tx-amount ${t.amount >= 0 ? "positive" : "negative"}`}>
-                {t.amount >= 0 ? "+" : ""}
-                {t.amount}
-              </div>
-            )}
-          </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

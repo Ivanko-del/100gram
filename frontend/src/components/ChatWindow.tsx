@@ -43,6 +43,10 @@ import {
 } from "../utils/selection";
 import "../styles/chatwindow.css";
 import ReportModal from "./ReportModal";
+import ErrorBoundary from "./ErrorBoundary";
+import { useStableCallback } from "../hooks/useStableCallback";
+import { takeSendSlot } from "../utils/rateLimit";
+import { draftKeyFor } from "../utils/drafts";
 
 interface Props {
   chat: ChatSummary;
@@ -96,6 +100,7 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   const noticeTimer = useRef<number | null>(null);
   const [reportMsg, setReportMsg] = useState<ChatMessage | null>(null);
   const [highlightId, setHighlightId] = useState<string | null>(null);
+  const highlightTimer = useRef<number | null>(null);
   const sentAt = useRef<number[]>([]);
   // when the "typing" doc was last written (0 = not typing), so we write it
   // every couple of seconds instead of on every keystroke
@@ -312,7 +317,8 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   // Leaves it alone while a modal / photo viewer is open (they own Escape).
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
+      // isComposing: Escape that dismisses an IME candidate list isn't ours
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
       if (confirmBulkDelete) {
         e.preventDefault();
         setConfirmBulkDelete(false);
@@ -339,6 +345,7 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   useEffect(() => {
     return () => {
       if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
+      if (highlightTimer.current !== null) window.clearTimeout(highlightTimer.current);
     };
   }, []);
 
@@ -362,41 +369,49 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
     return code ? `Не вдалося надіслати (${code}): ${msg}` : `Не вдалося надіслати: ${msg}`;
   }
 
-  // crude anti-flood: at most 8 messages per 10 seconds
+  // crude anti-flood: at most SEND_RATE_MAX messages per 10 seconds
   function tooFast(): boolean {
-    const now = Date.now();
-    sentAt.current = sentAt.current.filter((t) => now - t < 10_000);
-    if (sentAt.current.length >= 8) {
+    const next = takeSendSlot(sentAt.current, Date.now());
+    if (!next) {
       setSendError("Не так швидко — зачекай кілька секунд");
       return true;
     }
-    sentAt.current.push(now);
+    sentAt.current = next;
     return false;
   }
 
   /** The pending reply as stored on the new message; clears the reply bar. */
   function takeReply(): ChatMessage["replyTo"] {
     const reply = replyTo
-      ? { id: replyTo.id, name: replyTo.sender.displayName, text: replyQuoteText(replyTo), type: replyTo.type }
+      ? {
+          id: replyTo.id,
+          name: typeof replyTo.sender.displayName === "string" ? replyTo.sender.displayName : "",
+          text: replyQuoteText(replyTo),
+          type: replyTo.type,
+        }
       : null;
     setReplyTo(null);
     return reply;
   }
 
-  function sendMessage(content: string) {
-    if (!user || tooFast()) return;
+  // The send handlers return false when nothing was sent (rate-limited),
+  // so the composer keeps the text / draft / poll form instead of losing it.
+  function sendMessage(content: string): boolean {
+    if (!user || tooFast()) return false;
     setSendError(null);
     clearUnreadDivider();
     sendMessageApi(chat.id, user, content, "text", { replyTo: takeReply() }).catch((err) => setSendError(describeSendError(err)));
+    return true;
   }
 
-  function sendVoice(dataUrl: string, durationSec: number) {
-    if (!user || tooFast()) return;
+  function sendVoice(dataUrl: string, durationSec: number): boolean {
+    if (!user || tooFast()) return false;
     setSendError(null);
     clearUnreadDivider();
     sendMessageApi(chat.id, user, dataUrl, "voice", { replyTo: takeReply(), duration: durationSec }).catch((err) =>
       setSendError(describeSendError(err))
     );
+    return true;
   }
 
   function flashNotice(text: string) {
@@ -441,7 +456,12 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
     }
     el.scrollIntoView({ behavior: "smooth", block: "center" });
     setHighlightId(messageId);
-    setTimeout(() => setHighlightId(null), 1500);
+    // a second jump restarts the timer instead of being cut short by the first
+    if (highlightTimer.current !== null) window.clearTimeout(highlightTimer.current);
+    highlightTimer.current = window.setTimeout(() => {
+      highlightTimer.current = null;
+      setHighlightId(null);
+    }, 1500);
   }
 
   function loadOlder() {
@@ -462,25 +482,32 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
     if (unreadReadAt) setUnreadMarker({ chatId: chat.id, readAt: null });
   }
 
-  function sendImage(url: string) {
-    if (!user || tooFast()) return;
+  function sendImage(url: string): boolean {
+    if (!user || tooFast()) return false;
     setSendError(null);
     clearUnreadDivider();
     sendMessageApi(chat.id, user, url, "image").catch((err) => setSendError(describeSendError(err)));
+    return true;
   }
 
-  function sendPoll(question: string, options: string[]) {
-    if (!user || tooFast()) return;
+  function sendPoll(question: string, options: string[]): boolean {
+    if (!user || tooFast()) return false;
     setSendError(null);
     clearUnreadDivider();
     sendMessageApi(chat.id, user, question, "poll", { poll: { question, options } }).catch((err) =>
       setSendError(describeSendError(err))
     );
+    return true;
   }
 
   function handleVote(message: ChatMessage, optionIndex: number) {
     if (!user || !message.poll) return;
-    const previousIndex = message.poll.options.findIndex((_, i) => (message.poll!.votes[String(i)] ?? []).includes(user.id));
+    const options = Array.isArray(message.poll.options) ? message.poll.options : [];
+    const votes = (message.poll.votes ?? {}) as Record<string, unknown>;
+    const previousIndex = options.findIndex((_, i) => {
+      const voters = votes[String(i)];
+      return Array.isArray(voters) && voters.includes(user.id);
+    });
     votePoll(chat.id, message.id, user.id, optionIndex, previousIndex === -1 ? null : previousIndex).catch((err) =>
       setSendError(describeSendError(err))
     );
@@ -509,8 +536,8 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
 
   function handleReact(message: ChatMessage, emoji: string) {
     if (!user) return;
-    const mine = Object.entries(message.reactions)
-      .filter(([, uids]) => uids.includes(user.id))
+    const mine = Object.entries(message.reactions ?? {})
+      .filter(([, uids]) => Array.isArray(uids) && uids.includes(user.id))
       .map(([e]) => e);
     if (!mine.includes(emoji) && REACTIONS_PREMIUM.includes(emoji) && !user.isPremium) {
       setSendError("Ці реакції доступні з преміумом ⭐");
@@ -583,7 +610,9 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   }
 
   const query = searchQuery.trim().toLowerCase();
-  const shownMessages = query ? messages.filter((m) => m.type === "text" && m.content.toLowerCase().includes(query)) : messages;
+  const shownMessages = query
+    ? messages.filter((m) => m.type === "text" && typeof m.content === "string" && m.content.toLowerCase().includes(query))
+    : messages;
   const hasMore = messages.length >= pageSize && !query;
   const firstUnreadIdx = findFirstUnreadIndex(messages, unreadReadAt, user?.id);
   const unreadDividerId = firstUnreadIdx >= 0 && !query ? messages[firstUnreadIdx].id : null;
@@ -613,6 +642,22 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
     typingLabel ??
     (chat.isSaved ? "Твої нотатки й файли" : !isGroup && chat.statusText ? chat.statusText : isChannel ? `${chat.members.length} підписників` : isGroup ? `${chat.members.length} учасників` : formatLastSeen(chat.peerLastSeenAt));
   const otherMember = !isGroup ? chat.members.find((m) => m.id !== user?.id) : undefined;
+
+  // Stable identities for everything handed to the (memoised) MessageBubble,
+  // so a re-render here doesn't re-render every bubble.
+  const onBubbleToggleSelect = useStableCallback(toggleSelection);
+  const onBubbleSelect = useStableCallback(startSelection);
+  const onBubbleDelete = useStableCallback(handleDelete);
+  const onBubbleReact = useStableCallback(handleReact);
+  const onBubbleEdit = useStableCallback(handleEdit);
+  const onBubbleForward = useStableCallback((msg: ChatMessage) => setForwardMsgs([msg]));
+  const onBubbleJump = useStableCallback(jumpTo);
+  const onBubbleVote = useStableCallback(handleVote);
+  const onBubblePin = useStableCallback(handlePin);
+  const onBubbleUnpin = useStableCallback(handleUnpin);
+  const onBubbleMentionMissing = useStableCallback((name: string) => setSendError(`Користувача @${name} не знайдено`));
+  const peerReadAt = !isGroup && !chat.isSaved && chat.peerId ? chat.readBy[chat.peerId] ?? null : undefined;
+  const peerDeliveredAt = !isGroup && !chat.isSaved && chat.peerId ? chat.deliveredTo?.[chat.peerId] ?? null : undefined;
 
   function openHeaderInfo() {
     if (isGroup) {
@@ -771,35 +816,41 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
                         <span>Непрочитані повідомлення</span>
                       </div>
                     )}
-                    <MessageBubble
-                      message={m}
-                      isOwn={isOwn}
-                      showSender={showSender}
-                      canDelete={canDeleteMsg(m)}
-                      selectionMode={selecting}
-                      selected={selectedSet.has(m.id)}
-                      onToggleSelect={toggleSelection}
-                      onSelect={startSelection}
-                      onDelete={handleDelete}
-                      myUid={user?.id}
-                      isPremium={user?.isPremium}
-                      onReact={handleReact}
-                      onReply={canPost ? setReplyTo : undefined}
-                      onEdit={handleEdit}
-                      onForward={(msg) => setForwardMsgs([msg])}
-                      onJump={jumpTo}
-                      highlight={highlightId === m.id}
-                      peerReadAt={!isGroup && !chat.isSaved && chat.peerId ? chat.readBy[chat.peerId] ?? null : undefined}
-                      peerDeliveredAt={!isGroup && !chat.isSaved && chat.peerId ? chat.deliveredTo?.[chat.peerId] ?? null : undefined}
-                      onVote={handleVote}
-                      canPin={canPin}
-                      isPinned={chat.pinnedMessageId === m.id}
-                      onPin={handlePin}
-                      onUnpin={handleUnpin}
-                      onReport={setReportMsg}
-                      onMentionOpen={setProfileUid}
-                      onMentionMissing={(name) => setSendError(`Користувача @${name} не знайдено`)}
-                    />
+                    <ErrorBoundary
+                      label="message"
+                      resetKeys={[m]}
+                      fallback={<div className="render-fallback" role="note">Не вдалося показати повідомлення</div>}
+                    >
+                      <MessageBubble
+                        message={m}
+                        isOwn={isOwn}
+                        showSender={showSender}
+                        canDelete={canDeleteMsg(m)}
+                        selectionMode={selecting}
+                        selected={selectedSet.has(m.id)}
+                        onToggleSelect={onBubbleToggleSelect}
+                        onSelect={onBubbleSelect}
+                        onDelete={onBubbleDelete}
+                        myUid={user?.id}
+                        isPremium={user?.isPremium}
+                        onReact={onBubbleReact}
+                        onReply={canPost ? setReplyTo : undefined}
+                        onEdit={onBubbleEdit}
+                        onForward={onBubbleForward}
+                        onJump={onBubbleJump}
+                        highlight={highlightId === m.id}
+                        peerReadAt={peerReadAt}
+                        peerDeliveredAt={peerDeliveredAt}
+                        onVote={onBubbleVote}
+                        canPin={canPin}
+                        isPinned={chat.pinnedMessageId === m.id}
+                        onPin={onBubblePin}
+                        onUnpin={onBubbleUnpin}
+                        onReport={setReportMsg}
+                        onMentionOpen={setProfileUid}
+                        onMentionMissing={onBubbleMentionMissing}
+                      />
+                    </ErrorBoundary>
                   </Fragment>
                 );
               })}
@@ -890,7 +941,7 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
         </div>
       ) : canPost ? (
         <MessageInput
-          draftKey={chat.id}
+          draftKey={user ? draftKeyFor(user.id, chat.id) : undefined}
           onSend={sendMessage}
           onSendImage={sendImage}
           onSendPoll={sendPoll}

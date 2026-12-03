@@ -20,6 +20,14 @@ function storageKey(chatId: string): string {
   return KEY_PREFIX + chatId;
 }
 
+/** The draft key for one account's chat. Drafts are per account, not just
+ * per chat, so on a shared device the next person to sign in never sees
+ * the previous one's unsent text. Older drafts saved under the bare chat id
+ * are simply no longer read (and are wiped by `clearAllDrafts`). */
+export function draftKeyFor(uid: string, chatId: string): string {
+  return `${uid}:${chatId}`;
+}
+
 function storage(): Storage | null {
   try {
     return typeof localStorage === "undefined" ? null : localStorage;
@@ -92,5 +100,22 @@ function cancelPending(chatId: string) {
   if (queued) {
     clearTimeout(queued.timer);
     pending.delete(chatId);
+  }
+}
+
+/** Drops every saved and pending draft on this device - on sign-out. */
+export function clearAllDrafts(): void {
+  for (const key of [...pending.keys()]) cancelPending(key);
+  const store = storage();
+  if (!store) return;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < store.length; i++) {
+      const k = store.key(i);
+      if (k && k.startsWith(KEY_PREFIX)) keys.push(k);
+    }
+    keys.forEach((k) => store.removeItem(k));
+  } catch {
+    // storage unavailable - nothing to clear
   }
 }

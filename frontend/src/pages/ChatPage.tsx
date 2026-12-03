@@ -8,6 +8,7 @@ import { needsDeliveryReceipt } from "../utils/messageStatus";
 import { isNotifyPreviewEnabled, showMessageNotification } from "../utils/notify";
 import Sidebar from "../components/Sidebar";
 import ChatWindow from "../components/ChatWindow";
+import ErrorBoundary from "../components/ErrorBoundary";
 import LockPrompt from "../components/LockPrompt";
 import { useChatLock } from "../context/ChatLockContext";
 import { ChatSummary, User } from "../types";
@@ -165,13 +166,32 @@ export default function ChatPage() {
 
   return (
     <div className={`app-layout ${chatId ? "mobile-show-detail" : ""}`}>
-      <Sidebar chats={visibleChats} activeChatId={chatId} onChatCreated={handleChatCreated} />
+      <ErrorBoundary
+        label="sidebar"
+        resetKeys={[visibleChats.length]}
+        fallback={<div className="sidebar render-fallback-pane">Не вдалося показати список чатів</div>}
+      >
+        <Sidebar chats={visibleChats} activeChatId={chatId} onChatCreated={handleChatCreated} />
+      </ErrorBoundary>
       {activeChat && isLocked(activeChat.id) && hasPassword && !unlocked ? (
         <div className="chat-window-empty">
           <LockPrompt title={`«${activeChat.name}» заблоковано`} onCancel={() => navigate("/")} />
         </div>
       ) : activeChat ? (
-        <ChatWindow chat={activeChat} chats={visibleChats} />
+        <ErrorBoundary
+          label="chat window"
+          resetKeys={[activeChat.id]}
+          fallback={
+            <div className="chat-window-empty render-fallback-pane">
+              <p>Не вдалося показати цей чат. Спробуй відкрити інший або перезавантажити сторінку.</p>
+              <button type="button" className="btn-ghost" onClick={() => navigate("/")}>
+                До списку чатів
+              </button>
+            </div>
+          }
+        >
+          <ChatWindow chat={activeChat} chats={visibleChats} />
+        </ErrorBoundary>
       ) : (
         <div className="chat-window-empty">
           {loading ? "Завантаження чатів…" : (

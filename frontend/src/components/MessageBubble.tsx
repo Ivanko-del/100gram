@@ -2,7 +2,9 @@ import {
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
+  memo,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -29,13 +31,13 @@ import {
 } from "lucide-react";
 import { MAX_MESSAGE_LENGTH, REACTIONS_FREE, REACTIONS_PREMIUM } from "../constants";
 import { ChatMessage } from "../types";
-import { renderFormatted, stripFormatting } from "../utils/format";
+import { renderFormatted } from "../utils/format";
 import "../styles/bubble.css";
 import { messageStatus } from "../utils/messageStatus";
 import UserName from "./UserName";
 import MentionLink from "./MentionLink";
 import VoicePlayer from "./VoicePlayer";
-import { VOICE_LABEL } from "../utils/messagePreview";
+import { VOICE_LABEL, replyQuoteDisplay } from "../utils/messagePreview";
 
 interface Props {
   message: ChatMessage;
@@ -94,10 +96,28 @@ type SwipeState = {
 const NO_QUICK_REACT = "button, a, input, textarea, img, pre, code, .fmt-spoiler, .poll, .voice-player, .message-menu, .reaction-picker";
 
 function formatTime(iso: string) {
-  return new Date(iso).toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" });
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" });
 }
 
-export default function MessageBubble({
+/** Message fields come straight from Firestore and are untrusted: anything
+ * that isn't a string renders as nothing instead of crashing the bubble. */
+const asText = (v: unknown): string => (typeof v === "string" ? v : "");
+
+/** emoji -> uids, keeping only well-formed, non-empty entries. */
+function reactionEntries(reactions: unknown): [string, string[]][] {
+  if (!reactions || typeof reactions !== "object") return [];
+  return Object.entries(reactions as Record<string, unknown>).filter(
+    (e): e is [string, string[]] => Array.isArray(e[1]) && e[1].length > 0
+  );
+}
+
+/** Memoised: a chat re-renders on every keystroke in search, typing
+ * indicator, scroll-button toggle... - ChatWindow passes stable callbacks
+ * (useStableCallback) so unchanged bubbles skip re-rendering entirely. */
+export default memo(MessageBubble);
+
+function MessageBubble({
   message,
   isOwn,
   showSender,
@@ -130,7 +150,7 @@ export default function MessageBubble({
   const [picking, setPicking] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(message.content);
+  const [draft, setDraft] = useState(() => asText(message.content));
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [swipeActive, setSwipeActive] = useState(false);
   const [burst, setBurst] = useState<string | null>(null);
@@ -139,7 +159,20 @@ export default function MessageBubble({
   const swipeRef = useRef<SwipeState | null>(null);
   const suppressClickRef = useRef(false);
   const lastPointerTypeRef = useRef<string>("mouse");
-  const reactions = Object.entries(message.reactions ?? {}).filter(([, uids]) => uids.length > 0);
+  const reactions = reactionEntries(message.reactions);
+  const content = asText(message.content);
+  const isTextLike = message.type !== "image" && message.type !== "voice" && !(message.type === "poll" && message.poll);
+  // Parsing the formatting is the costly part of a bubble - only redo it
+  // when the text itself (or the mention handlers) change.
+  const formatted = useMemo(
+    () =>
+      isTextLike
+        ? renderFormatted(content, (token, key) => (
+            <MentionLink key={key} token={token} onOpen={onMentionOpen} onMissing={onMentionMissing} />
+          ))
+        : null,
+    [isTextLike, content, onMentionOpen, onMentionMissing]
+  );
   // swipe-to-reply and double-click reactions are off while selecting
   const canSwipe = !!onReply && !editing && !selectionMode;
 
@@ -185,7 +218,16 @@ export default function MessageBubble({
     if (commit && st.armed) onReply?.(message);
   }
 
+  /** React events bubble through portals: the photo viewer is portalled
+   * out of the bubble, yet its pointer events would still reach these
+   * handlers (swiping through photos replied to the message). Only events
+   * from the bubble's real DOM subtree count. */
+  function fromBubble(e: { currentTarget: Element; target: EventTarget }): boolean {
+    return e.target instanceof Node && e.currentTarget.contains(e.target);
+  }
+
   function onPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    if (!fromBubble(e)) return;
     lastPointerTypeRef.current = e.pointerType;
     if (e.pointerType !== "touch" || !canSwipe) return;
     // code blocks keep their native horizontal scroll, the voice seek bar its drag
@@ -243,13 +285,13 @@ export default function MessageBubble({
 
   // ---- double-click = quick reaction (desktop) ----
   function onDoubleClick(e: ReactMouseEvent<HTMLDivElement>) {
-    if (!onReact || editing || selectionMode || lastPointerTypeRef.current === "touch") return;
+    if (!onReact || editing || selectionMode || lastPointerTypeRef.current === "touch" || !fromBubble(e)) return;
     if (message.type === "poll") return;
     if (e.target instanceof Element && e.target.closest(NO_QUICK_REACT)) return;
     const emoji = REACTIONS_FREE[0];
     // the double-click also selected a word - drop that selection
     window.getSelection()?.removeAllRanges();
-    const alreadyMine = !!myUid && (message.reactions?.[emoji] ?? []).includes(myUid);
+    const alreadyMine = !!myUid && reactions.some(([em, uids]) => em === emoji && uids.includes(myUid));
     onReact(message, emoji);
     if (!alreadyMine) {
       setBurst(emoji);
@@ -293,7 +335,7 @@ export default function MessageBubble({
       onKeyDown={selectionMode ? onRowKeyDown : undefined}
       role={selectionMode ? "checkbox" : undefined}
       aria-checked={selectionMode ? selected : undefined}
-      aria-label={selectionMode ? `Вибрати повідомлення від ${message.sender.displayName}` : undefined}
+      aria-label={selectionMode ? `Вибрати повідомлення від ${asText(message.sender?.displayName)}` : undefined}
       tabIndex={selectionMode ? 0 : undefined}
     >
       {selectionMode && (
@@ -329,14 +371,14 @@ export default function MessageBubble({
           </span>
         )}
         {showSender && !isOwn && (
-          <div className="message-sender" style={{ color: message.sender.nameColor ?? message.sender.avatarColor }}>
+          <div className="message-sender" style={{ color: asText(message.sender.nameColor) || asText(message.sender.avatarColor) || undefined }}>
             <UserName name={message.sender.displayName} emoji={message.sender.emojiStatus} />
           </div>
         )}
-        {message.forwardedFrom && <div className="message-forwarded">↪ Переслано від {message.forwardedFrom}</div>}
-        {message.replyTo && (
-          <button type="button" className="message-quote" onClick={() => onJump?.(message.replyTo!.id)}>
-            <span className="message-quote-name">{message.replyTo.name}</span>
+        {asText(message.forwardedFrom) && <div className="message-forwarded">↪ Переслано від {asText(message.forwardedFrom)}</div>}
+        {message.replyTo && typeof message.replyTo === "object" && (
+          <button type="button" className="message-quote" onClick={() => onJump?.(asText(message.replyTo!.id))}>
+            <span className="message-quote-name">{asText(message.replyTo.name)}</span>
             <span className="message-quote-text">
               {message.replyTo.type === "image" ? (
                 <>
@@ -348,10 +390,10 @@ export default function MessageBubble({
                 </>
               ) : message.replyTo.type === "poll" ? (
                 <>
-                  <BarChart3 size={13} className="inline-icon" /> {message.replyTo.text}
+                  <BarChart3 size={13} className="inline-icon" /> {asText(message.replyTo.text)}
                 </>
               ) : (
-                stripFormatting(message.replyTo.text)
+                replyQuoteDisplay(message.replyTo.text)
               )}
             </span>
           </button>
@@ -365,7 +407,7 @@ export default function MessageBubble({
           <>
             <img
               className="message-image"
-              src={message.content}
+              src={content}
               alt="Фото"
               loading="lazy"
               onClick={() => setLightboxOpen(true)}
@@ -383,7 +425,7 @@ export default function MessageBubble({
                   </button>
                   <img
                     className="lightbox-image"
-                    src={message.content}
+                    src={content}
                     alt=""
                     onClick={(e) => e.stopPropagation()}
                   />
@@ -392,7 +434,7 @@ export default function MessageBubble({
               )}
           </>
         ) : message.type === "voice" ? (
-          <VoicePlayer src={message.content} duration={message.duration} />
+          <VoicePlayer src={content} duration={typeof message.duration === "number" ? message.duration : null} />
         ) : message.type === "poll" && message.poll ? (
           <PollView poll={message.poll} myUid={myUid} onVote={(idx) => onVote?.(message, idx)} />
         ) : editing ? (
@@ -401,11 +443,26 @@ export default function MessageBubble({
             onSubmit={(e) => {
               e.preventDefault();
               const text = draft.trim();
-              if (text && text !== message.content) onEdit?.(message, text);
+              if (text && text !== content) onEdit?.(message, text);
               setEditing(false);
             }}
           >
-            <textarea aria-label="Редагувати повідомлення" value={draft} onChange={(e) => setDraft(e.target.value)} rows={2} maxLength={MAX_MESSAGE_LENGTH} autoFocus />
+            <textarea
+              aria-label="Редагувати повідомлення"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                // Escape cancels the edit (and only the edit: preventDefault
+                // tells the chat's own Escape handler to leave the reply alone)
+                if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  setEditing(false);
+                }
+              }}
+              rows={2}
+              maxLength={MAX_MESSAGE_LENGTH}
+              autoFocus
+            />
             <div className="message-edit-actions">
               <button type="submit" className="btn-primary">Зберегти</button>
               <button type="button" className="btn-ghost" onClick={() => setEditing(false)}>Скасувати</button>
@@ -413,9 +470,7 @@ export default function MessageBubble({
           </form>
         ) : (
           <div className="message-content">
-            {renderFormatted(message.content, (token, key) => (
-              <MentionLink key={key} token={token} onOpen={onMentionOpen} onMissing={onMentionMissing} />
-            ))}
+            {formatted}
             {message.editedAt && <span className="message-edited"> (ред.)</span>}
           </div>
         )}
@@ -456,7 +511,7 @@ export default function MessageBubble({
               </button>
             )}
             {onEdit && isOwn && message.type === "text" && (
-              <button type="button" onClick={() => { setMenuOpen(false); setDraft(message.content); setEditing(true); }}>
+              <button type="button" onClick={() => { setMenuOpen(false); setDraft(content); setEditing(true); }}>
                 <Pencil size={15} /> Редагувати
               </button>
             )}
@@ -481,7 +536,7 @@ export default function MessageBubble({
               </button>
             )}
             {message.type === "text" && (
-              <button type="button" onClick={() => { setMenuOpen(false); navigator.clipboard?.writeText(message.content).catch(() => {}); }}>
+              <button type="button" onClick={() => { setMenuOpen(false); navigator.clipboard?.writeText(content).catch(() => {}); }}>
                 <Copy size={15} /> Копіювати
               </button>
             )}
@@ -552,22 +607,29 @@ function MessageTicks({ message, peerReadAt, peerDeliveredAt }: { message: ChatM
 }
 
 function PollView({ poll, myUid, onVote }: { poll: NonNullable<ChatMessage["poll"]>; myUid?: string; onVote: (optionIndex: number) => void }) {
-  const counts = poll.options.map((_, i) => (poll.votes[String(i)] ?? []).length);
+  // untrusted shape: options must be an array, each vote list an array
+  const options = Array.isArray(poll.options) ? poll.options : [];
+  const votes = poll.votes && typeof poll.votes === "object" ? (poll.votes as Record<string, unknown>) : {};
+  const votersOf = (i: number): unknown[] => {
+    const v = votes[String(i)];
+    return Array.isArray(v) ? v : [];
+  };
+  const counts = options.map((_, i) => votersOf(i).length);
   const total = counts.reduce((a, b) => a + b, 0);
-  const myIndex = poll.options.findIndex((_, i) => myUid && (poll.votes[String(i)] ?? []).includes(myUid));
+  const myIndex = options.findIndex((_, i) => !!myUid && votersOf(i).includes(myUid));
 
   return (
     <div className="poll">
       <div className="poll-question">
-        <BarChart3 size={15} className="inline-icon" /> {poll.question}
+        <BarChart3 size={15} className="inline-icon" /> {asText(poll.question)}
       </div>
-      {poll.options.map((option, i) => {
+      {options.map((option, i) => {
         const pct = total > 0 ? Math.round((counts[i] / total) * 100) : 0;
         const mine = i === myIndex;
         return (
           <button type="button" key={i} className={`poll-option ${mine ? "mine" : ""}`} onClick={() => onVote(i)}>
             <div className="poll-option-bar" style={{ width: `${pct}%` }} />
-            <span className="poll-option-label">{mine ? "✓ " : ""}{option}</span>
+            <span className="poll-option-label">{mine ? "✓ " : ""}{asText(option)}</span>
             <span className="poll-option-pct">{pct}%</span>
           </button>
         );

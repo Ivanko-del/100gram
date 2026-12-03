@@ -42,8 +42,10 @@ const MARKER_TYPE: Record<Marker, StyleType> = {
   "||": "spoiler",
 };
 
-/** Hard cap so a pathological multi-megabyte paste can't stall rendering. */
-const MAX_FORMAT_LENGTH = 20000;
+/** Hard cap so a pathological paste can't stall rendering: longer text is
+ * shown as-is. Messages are limited to MAX_MESSAGE_LENGTH (4000) by the
+ * composer, but that isn't enforced server-side, so keep a margin. */
+export const MAX_FORMAT_LENGTH = 5000;
 
 const SCAN_RE = new RegExp(`(\`\`\`[\\s\\S]*?\`\`\`)|(\`[^\`\\n]+\`)|(${URL_SRC})|(${MENTION_SRC})`, "g");
 const MARKER_RE = /\*\*|~~|\|\||__|_/g;
@@ -51,7 +53,7 @@ const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
 const ALNUM_RE = /[\p{L}\p{N}]/u;
 const SPACE_RE = /\s/;
 /** Chars we peel off the end of a URL match: closing markers and trailing punctuation. */
-const URL_TRAILING_RE = /[*_~|`.,:;!?'")\]]+$/;
+const URL_TRAILING_CHARS = new Set("*_~|`.,:;!?'\")]");
 const URL_MIN_RE = /^(?:https?:\/\/|www\.)[^\s]+$/;
 const LANG_RE = /^[a-zA-Z0-9+#._-]{1,20}$/;
 
@@ -100,8 +102,11 @@ function scan(text: string): Atom[] {
       const inner = code.slice(1, -1);
       if (inner.trim()) node = { type: "code", text: inner };
     } else if (url !== undefined) {
-      let u = url;
-      while (URL_TRAILING_RE.test(u)) u = u.replace(URL_TRAILING_RE, "");
+      // walk back over trailing markers/punctuation - a plain loop, since an
+      // end-anchored regex here rescans the whole run for every char (O(n^2))
+      let endPos = url.length;
+      while (endPos > 0 && URL_TRAILING_CHARS.has(url[endPos - 1])) endPos--;
+      const u = url.slice(0, endPos);
       if (URL_MIN_RE.test(u) && !/^www\.$/.test(u)) {
         node = { type: "link", text: u, href: u.startsWith("www.") ? `https://${u}` : u };
         consumed = u.length;
@@ -202,8 +207,29 @@ function pushNode(out: FormatNode[], node: FormatNode) {
   out.push(node);
 }
 
+/** For every marker kind, `next[k][i]` is the index of the first token at or
+ * after `i` that can close that kind (tokens.length if none). Lets each
+ * opener find its closer in O(1) instead of scanning to the end - otherwise
+ * a long run of unmatched openers (`**a **a **a ...`) is quadratic. */
+type CloserIndex = Record<Marker, Int32Array>;
+
+function buildCloserIndex(tokens: Token[]): CloserIndex {
+  const n = tokens.length;
+  const index = {} as CloserIndex;
+  for (const mark of Object.keys(MARKER_TYPE) as Marker[]) {
+    const arr = new Int32Array(n + 1);
+    arr[n] = n;
+    for (let i = n - 1; i >= 0; i--) {
+      const t = tokens[i];
+      arr[i] = t.kind === "mark" && t.mark === mark && t.close ? i : arr[i + 1];
+    }
+    index[mark] = arr;
+  }
+  return index;
+}
+
 /** Stage 2: pair markers within tokens[start, end). */
-function parseInline(tokens: Token[], start: number, end: number): FormatNode[] {
+function parseInline(tokens: Token[], start: number, end: number, closers: CloserIndex): FormatNode[] {
   const out: FormatNode[] = [];
   let i = start;
   while (i < end) {
@@ -219,21 +245,17 @@ function parseInline(tokens: Token[], start: number, end: number): FormatNode[] 
       continue;
     }
     let closer = -1;
-    if (t.open) {
-      for (let j = i + 2; j < end; j++) {
-        const c = tokens[j];
-        if (c.kind === "mark" && c.mark === t.mark && c.close) {
-          closer = j;
-          break;
-        }
-      }
+    if (t.open && i + 2 < end) {
+      // nearest valid closer of the same kind, leaving at least one token between
+      const j = closers[t.mark][i + 2];
+      if (j < end) closer = j;
     }
     if (closer === -1) {
       pushNode(out, { type: "text", text: t.mark });
       i++;
       continue;
     }
-    pushNode(out, { type: MARKER_TYPE[t.mark], children: parseInline(tokens, i + 1, closer) });
+    pushNode(out, { type: MARKER_TYPE[t.mark], children: parseInline(tokens, i + 1, closer, closers) });
     i = closer + 1;
   }
   return out;
@@ -241,10 +263,11 @@ function parseInline(tokens: Token[], start: number, end: number): FormatNode[] 
 
 /** Parses message text into a formatting tree (pure, no React). */
 export function parseFormatting(text: string): FormatNode[] {
-  if (!text) return [];
+  // Firestore data is untrusted: a non-string content must not crash the UI
+  if (typeof text !== "string" || !text) return [];
   if (text.length > MAX_FORMAT_LENGTH) return [{ type: "text", text }];
   const tokens = tokenize(scan(text));
-  return parseInline(tokens, 0, tokens.length);
+  return parseInline(tokens, 0, tokens.length, buildCloserIndex(tokens));
 }
 
 function spoilerMask(len: number) {
@@ -277,9 +300,16 @@ export function stripFormatting(text: string, { hideSpoilers = true }: { hideSpo
   return flatten(parseFormatting(text), hideSpoilers);
 }
 
+const SPOILER_LABEL = "Спойлер - натисни, щоб показати";
+
 function toggleSpoiler(el: HTMLElement) {
   const revealed = el.classList.toggle("revealed");
   el.setAttribute("aria-expanded", String(revealed));
+  // While hidden the label stands in for the text; once revealed it must go,
+  // or a screen reader keeps announcing "Спойлер" instead of the content.
+  // React never re-applies it: the prop itself never changes.
+  if (revealed) el.removeAttribute("aria-label");
+  else el.setAttribute("aria-label", SPOILER_LABEL);
 }
 
 function onSpoilerClick(e: MouseEvent<HTMLElement>) {
@@ -325,7 +355,7 @@ function renderNodes(nodes: FormatNode[], renderMention?: MentionRenderer): Reac
             role="button"
             tabIndex={0}
             aria-expanded="false"
-            aria-label="Спойлер - натисни, щоб показати"
+            aria-label={SPOILER_LABEL}
             title="Спойлер"
             onClick={onSpoilerClick}
             onKeyDown={onSpoilerKey}
@@ -358,6 +388,7 @@ function renderNodes(nodes: FormatNode[], renderMention?: MentionRenderer): Reac
 /** Renders message text with formatting, mentions and links as React nodes.
  * Returns the plain string when there's nothing to format. */
 export function renderFormatted(text: string, renderMention?: MentionRenderer): ReactNode {
+  if (typeof text !== "string") return null;
   const nodes = parseFormatting(text);
   if (nodes.length === 0) return text;
   if (nodes.length === 1 && nodes[0].type === "text") return nodes[0].text;

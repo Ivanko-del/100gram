@@ -46,6 +46,7 @@ import { folderTabId } from "../utils/folders";
 import { SITE_ADMIN_USERNAME, TIER_LIMITS, isSiteAdmin, tierLimits } from "../constants";
 import NewChatModal from "./NewChatModal";
 import { stripFormatting } from "../utils/format";
+import ErrorBoundary from "./ErrorBoundary";
 
 interface SidebarProps {
   chats: ChatSummary[];
@@ -235,7 +236,7 @@ export default function Sidebar({ chats, activeChatId, onChatCreated }: SidebarP
   const searchText = query.trim().toLowerCase();
   const pool = showVault ? vaultChats : showArchive ? archivedChats : activeChats;
   const filteredChats = pool
-    .filter((c) => (showArchive || showVault || inFilter(c, activeFilter)) && c.name.toLowerCase().includes(searchText))
+    .filter((c) => (showArchive || showVault || inFilter(c, activeFilter)) && (typeof c.name === "string" ? c.name : "").toLowerCase().includes(searchText))
     .sort((a, b) => Number(pinned.includes(b.id)) - Number(pinned.includes(a.id)));
 
   // Like Telegram: the archive row sits just above the list and is scrolled
@@ -519,6 +520,11 @@ export default function Sidebar({ chats, activeChatId, onChatCreated }: SidebarP
             {!showArchive && !showVault && !searchText && i > 0 && pinned.includes(filteredChats[i - 1].id) && !pinned.includes(chat.id) && (
               <div className="chat-section-divider" role="separator" />
             )}
+            <ErrorBoundary
+              label="chat row"
+              resetKeys={[chat]}
+              fallback={<div className="render-fallback" role="note">Не вдалося показати чат</div>}
+            >
             <button
               className={`chat-list-item ${chat.id === activeChatId ? "active" : ""}`}
               onClick={() => openChat(chat)}
@@ -569,6 +575,7 @@ export default function Sidebar({ chats, activeChatId, onChatCreated }: SidebarP
                 </div>
               </div>
             </button>
+            </ErrorBoundary>
             </Fragment>
           ))}
         </div>
