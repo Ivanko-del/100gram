@@ -19,13 +19,13 @@
 
 .fmt-code,
 .fmt-pre {
-  font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  font-family: var(--font-mono);
 }
 
 .fmt-code {
   font-size: 0.88em;
   padding: 1px 5px;
-  border-radius: 5px;
+  border-radius: var(--r-xs);
   background: color-mix(in srgb, var(--text-primary) 10%, transparent);
   color: var(--accent);
   white-space: pre-wrap;
@@ -36,13 +36,13 @@
 
 .fmt-pre {
   display: block;
-  margin: 4px 0;
-  padding: 7px 10px 8px;
+  margin: 6px 0 4px;
+  padding: 8px 12px 9px;
   max-width: 100%;
   overflow-x: auto;
   border-left: 3px solid var(--accent);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  border-radius: var(--r-xs) var(--r-sm) var(--r-sm) var(--r-xs);
+  background: color-mix(in srgb, var(--text-primary) 7%, transparent);
   font-size: 12.5px;
   line-height: 1.45;
   white-space: pre;
@@ -58,12 +58,25 @@
 
 .fmt-pre-lang {
   display: block;
-  margin-bottom: 3px;
+  margin-bottom: 4px;
+  font-family: var(--font-ui);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
   color: var(--accent);
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* own bubbles are accent-filled: code takes the bubble's own text colour */
+.message-row.own .fmt-code,
+.message-row.own .fmt-pre-lang {
+  color: var(--bubble-own-accent);
+}
+
+.message-row.own .fmt-pre {
+  border-left-color: var(--bubble-own-accent);
 }
 
 /* ---- Spoiler: hidden behind a blurred, shimmering dot pattern until tapped ---- */
@@ -249,7 +262,7 @@
 
 /* own bubbles are accent-coloured already: invert the button */
 .message-row.own .voice-play-btn {
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.94);
   color: var(--accent-strong);
 }
 
@@ -419,6 +432,7 @@
 .select-check.on {
   background: var(--accent-strong);
   border-color: var(--accent-strong);
+  color: var(--on-accent);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -74,6 +74,15 @@ function captureReadAt(chat: ChatSummary, myUid: string | undefined): string | n
   return myUid && isUnread(chat, myUid) ? chat.readBy[myUid] ?? null : null;
 }
 
+/** Consecutive messages from one sender, a few minutes apart, are drawn as
+ * one visual run (tight spacing, a single tail). Purely cosmetic. */
+const RUN_GAP_MS = 5 * 60_000;
+function isSameRun(a: ChatMessage | undefined, b: ChatMessage): boolean {
+  if (!a || a.sender.id !== b.sender.id) return false;
+  const gap = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  return gap >= 0 && gap < RUN_GAP_MS;
+}
+
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 }
@@ -809,6 +818,9 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
                 // the sender's name shows again after a day break or the unread bar
                 const showSender = isGroup && !isChannel && (!prev || i === 0 || isUnreadStart || prev.sender.id !== m.sender.id);
                 const isOwn = m.sender.id === user?.id;
+                const next = group.items[i + 1]?.m;
+                const joinPrev = i > 0 && !isUnreadStart && isSameRun(prev, m);
+                const joinNext = !!next && next.id !== unreadDividerId && isSameRun(m, next);
                 return (
                   <Fragment key={m.id}>
                     {isUnreadStart && (
@@ -849,6 +861,8 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
                         onReport={setReportMsg}
                         onMentionOpen={setProfileUid}
                         onMentionMissing={onBubbleMentionMissing}
+                        joinPrev={joinPrev}
+                        joinNext={joinNext}
                       />
                     </ErrorBoundary>
                   </Fragment>

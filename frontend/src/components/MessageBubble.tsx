@@ -76,6 +76,10 @@ interface Props {
   onToggleSelect?: (message: ChatMessage) => void;
   /** "Вибрати" in the menu: start multi-select with this message */
   onSelect?: (message: ChatMessage) => void;
+  /** visual grouping: the previous / next message is from the same sender,
+   * so the bubbles stack tightly and only the last one keeps its tail */
+  joinPrev?: boolean;
+  joinNext?: boolean;
 }
 
 /** Swipe distance (px) that triggers reply, and the max visual pull. */
@@ -145,6 +149,8 @@ function MessageBubble({
   selected = false,
   onToggleSelect,
   onSelect,
+  joinPrev = false,
+  joinNext = false,
 }: Props) {
   const [confirming, setConfirming] = useState(false);
   const [picking, setPicking] = useState(false);
@@ -330,7 +336,7 @@ function MessageBubble({
   return (
     <div
       id={`msg-${message.id}`}
-      className={`message-row ${isOwn ? "own" : ""} ${highlight ? "highlight" : ""} ${canSwipe ? "swipe-enabled" : ""}${selectionMode ? " selecting" : ""}${selected ? " selected" : ""}`}
+      className={`message-row ${isOwn ? "own" : ""} ${highlight ? "highlight" : ""} ${canSwipe ? "swipe-enabled" : ""}${selectionMode ? " selecting" : ""}${selected ? " selected" : ""}${joinPrev ? " join-prev" : ""}${joinNext ? " join-next" : ""}`}
       onClickCapture={selectionMode ? onRowClickCapture : undefined}
       onKeyDown={selectionMode ? onRowKeyDown : undefined}
       role={selectionMode ? "checkbox" : undefined}
@@ -351,7 +357,6 @@ function MessageBubble({
       <div
         ref={bubbleRef}
         className="message-bubble"
-        style={!isOwn ? { borderTopLeftRadius: 4 } : { borderTopRightRadius: 4 }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
