@@ -22,7 +22,6 @@ import {
   deleteAccount,
   getCurrentEmail,
   getUserProfile,
-  grantPremiumFromAxioma,
   setUserBlocked,
   resetChatLockWithAccountPassword,
   setMyPhone,
@@ -32,9 +31,7 @@ import {
   transferGrams,
   updateProfile,
 } from "../data/firestore-api";
-import { AXIOMA_EXCHANGE_RATE, AxiomaError, withdrawFromAxioma } from "../axioma";
 import { useAuth } from "../context/AuthContext";
-import { useAxioma } from "../hooks/useAxioma";
 import { useInstallPrompt } from "../hooks/useInstallPrompt";
 import { compressImageToDataUrl } from "../utils/image";
 import { isSoundEnabled, playNotificationSound, setSoundEnabled } from "../utils/sound";
@@ -54,7 +51,6 @@ import {
   PREMIUM_PLANS, SITE_ADMIN_USERNAME, isSiteAdmin } from "../constants";
 import { PremiumPlan, PublicUser, User, WalletTransaction } from "../types";
 import Avatar from "../components/Avatar";
-import AxiomaCard from "../components/AxiomaCard";
 import UserProfileModal from "../components/UserProfileModal";
 import { formatPhone, normalizePhone } from "../utils/phone";
 import type { ConfirmationResult } from "firebase/auth";
@@ -950,8 +946,6 @@ function WalletTab({ user }: TabProps) {
         </button>
       </form>
 
-      <AxiomaCard user={user} />
-
       <button type="button" className="history-toggle" onClick={() => setHistoryOpen((v) => !v)} aria-expanded={historyOpen}>
         <span>Історія{transactions.length > 0 ? ` · ${transactions.length}` : ""}</span>
         <span className={`history-chevron ${historyOpen ? "open" : ""}`}>▾</span>
@@ -961,11 +955,11 @@ function WalletTab({ user }: TabProps) {
         {(historyOpen ? transactions : []).map((t) => (
           <div key={t.id} className="tx-row">
             <div className="tx-icon">
-              {t.type === "premium_purchase" || t.type === "premium_purchase_axioma"
+              {t.type.startsWith("premium_purchase")
                 ? "⭐"
                 : t.type === "welcome_bonus"
                   ? "🎁"
-                  : t.type === "axioma_topup"
+                  : t.type !== "transfer"
                     ? "💳"
                     : t.direction === "in"
                       ? "⬇️"
@@ -975,7 +969,7 @@ function WalletTab({ user }: TabProps) {
               <div className="tx-title">
                 {t.type === "welcome_bonus"
                   ? "Вітальний бонус"
-                  : t.type === "premium_purchase" || t.type === "premium_purchase_axioma" || t.type === "axioma_topup"
+                  : t.type !== "transfer"
                     ? t.note ?? "Покупка преміум"
                     : t.direction === "in"
                       ? `Від @${t.counterparty.username}`
@@ -997,7 +991,6 @@ function WalletTab({ user }: TabProps) {
 }
 
 function PremiumTab({ user }: TabProps) {
-  const { linked: axiomaLinked } = useAxioma();
   const [buying, setBuying] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -1011,21 +1004,6 @@ function PremiumTab({ user }: TabProps) {
       setSuccess(`Преміум активовано: ${plan.label} ✓`);
     } catch (e2) {
       setError(e2 instanceof DataError ? e2.message : "Не вдалося оформити преміум");
-    } finally {
-      setBuying(null);
-    }
-  }
-
-  async function buyWithAxioma(plan: PremiumPlan) {
-    setBuying(plan.id + ":axioma");
-    setError(null);
-    setSuccess(null);
-    try {
-      await withdrawFromAxioma(plan.price / AXIOMA_EXCHANGE_RATE, `Преміум 100 ГРАМ: ${plan.label}`);
-      await grantPremiumFromAxioma(user.id, plan);
-      setSuccess(`Преміум активовано карткою Аксіоми: ${plan.label} ✓`);
-    } catch (e2) {
-      setError(e2 instanceof AxiomaError || e2 instanceof DataError ? e2.message : "Не вдалося оплатити карткою Аксіоми");
     } finally {
       setBuying(null);
     }
@@ -1073,19 +1051,9 @@ function PremiumTab({ user }: TabProps) {
             <button className="btn-primary" disabled={!!buying} onClick={() => buy(plan)}>
               {buying === plan.id ? "Оформлення…" : "Оформити за ГРАМи"}
             </button>
-            {axiomaLinked && (
-              <button className="btn-ghost" disabled={!!buying} onClick={() => buyWithAxioma(plan)}>
-                {buying === plan.id + ":axioma" ? "Оплата…" : `💳 ${plan.price / AXIOMA_EXCHANGE_RATE} ₴ Аксіомою`}
-              </button>
-            )}
           </div>
         ))}
       </div>
-      {!axiomaLinked && (
-        <p className="settings-hint">
-          Прив'яжи картку Аксіоми в Гаманці, щоб платити преміум напряму нею.
-        </p>
-      )}
     </div>
   );
 }

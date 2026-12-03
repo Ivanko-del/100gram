@@ -122,13 +122,12 @@ firestore.rules          # Security Rules для Firestore (users, chats, messag
 frontend/
   src/
     firebase.ts            # ініціалізація Firebase (App, Auth, Firestore)
-    axioma.ts               # окремий named Firebase app для інтеграції з Аксіома Банком
     data/firestore-api.ts  # весь доступ до даних: auth, users, chats, messages, гаманець, преміум
     data/phone-auth.ts      # Firebase Phone Auth (SMS-код)
     data/chat-lock.ts        # хешування пароля на чат (PBKDF2)
     pages/                 # Login, Register, ChatPage, SettingsPage
     components/            # Sidebar, ChatWindow, MessageBubble, MessageInput, Avatar, ForwardModal, SmsCodeStep, LockPrompt, LockSetupModal
-    hooks/                   # useAxioma, useInstallPrompt, useUnreadCounts
+    hooks/                   # useInstallPrompt, useUnreadCounts
     utils/                   # image.ts, sound.ts, lastSeen.ts, phone.ts, prefs.ts, unread.ts
     context/                 # AuthContext.tsx, ChatLockContext.tsx
 ```
@@ -159,33 +158,3 @@ chats/{chatId}/typing/{uid}        -> ефемерний індикатор "д�
 редагувати власне поле `grams` напряму (для цього знадобились би Cloud Functions
 на платному плані) — прийнятний компроміс для несерйозного застосунку, але
 не варто зберігати тут щось цінне.
-
-## Інтеграція з Аксіома Банком
-
-[Аксіома Банк](https://aksioma-bay.vercel.app/) ([код](https://github.com/Ivanko-del/Aksioma)) —
-окремий проєкт з власною віртуальною валютою (без реальних грошей), який
-використовується як спільна "картка" для кількох застосунків одного автора.
-Хто ще не має картки, реєструється напряму на сайті Аксіоми (посилання є і
-в самій картці гаманця в 100 ГРАМ — `AXIOMA_SITE_URL` у `frontend/src/axioma.ts`).
-У Гаманці (Налаштування → Гаманець) можна:
-
-1. Увійти у свій акаунт Аксіоми (нік + пароль — окремі від акаунта 100 ГРАМ)
-2. Прив'язати картку до профілю 100 ГРАМ (`link(username)`)
-3. Списувати ₴ з картки й зараховувати ГРАМи (курс 1 ГРАМ = 1 ₴, `AXIOMA_EXCHANGE_RATE`
-   у `frontend/src/axioma.ts`)
-4. У вкладці Преміум — оплатити підписку напряму карткою Аксіоми, минаючи ГРАМи
-
-Технічно Аксіома підключена окремим SDK (`frontend/public/axioma-sdk.js`, копія з
-репозиторію Аксіоми) поверх Firebase v8 compat API (`firebase-app.js`, `firebase-auth.js`,
-`firebase-database.js` у `index.html`) — це не конфліктує з основним Firebase-проєктом
-100 ГРАМ, який використовує v9 modular SDK і Firestore, бо Аксіома ініціалізується як
-окремий *named app* (`firebase.initializeApp(config, 'axioma')`) у своїй власній
-Firebase-базі (Realtime Database), нею користуються `frontend/src/axioma.ts` та
-хук `useAxioma`.
-
-**Важливо:** щоб вхід в Аксіому працював з задеплоєного сайту (не тільки з
-localhost), потрібно один раз додати домен Vercel у список дозволених доменів
-на боці *проєкту Аксіоми* (не 100 ГРАМ): Firebase Console → проєкт `axioma-bank` →
-Authentication → Settings → Authorized domains → додати домен виду
-`100gram.vercel.app`. Без цього кроку вхід у Аксіому з задеплоєного сайту впаде
-з помилкою `auth/unauthorized-domain`.
