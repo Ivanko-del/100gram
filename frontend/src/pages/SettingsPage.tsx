@@ -48,7 +48,7 @@ import {
   PREMIUM_PIN_LIMIT,
   PREMIUM_REACTIONS_PER_MESSAGE,
   FREE_REACTIONS_PER_MESSAGE,
-  PREMIUM_PLANS, SITE_ADMIN_USERNAME, isSiteAdmin } from "../constants";
+  PREMIUM_PLANS, SITE_ADMIN_USERNAME, SMS_ENABLED, isSiteAdmin } from "../constants";
 import { PremiumPlan, PublicUser, User, WalletTransaction } from "../types";
 import Avatar from "../components/Avatar";
 import UserProfileModal from "../components/UserProfileModal";
@@ -1122,7 +1122,7 @@ function PhoneSection({ user }: TabProps) {
   }
 
   async function remove() {
-    if (!window.confirm("Прибрати номер телефону з акаунта? Вхід за SMS перестане працювати.")) return;
+    if (!window.confirm(SMS_ENABLED ? "Прибрати номер телефону з акаунта? Вхід за SMS перестане працювати." : "Прибрати номер телефону з акаунта?")) return;
     setBusy(true);
     setError(null);
     try {
@@ -1146,16 +1146,20 @@ function PhoneSection({ user }: TabProps) {
         <>
           <input type="tel" inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="+380 67 123 45 67" />
           <p className="settings-hint">
-            Номер можна просто зберегти, а можна підтвердити SMS-кодом — тоді працює вхід за номером.
+            {SMS_ENABLED
+              ? "Номер можна просто зберегти, а можна підтвердити SMS-кодом — тоді працює вхід за номером."
+              : "За номером тебе зможуть знайти друзі."}
           </p>
           {error && <div className="auth-error">{error}</div>}
           <div className="phone-section-actions">
             <button type="button" className="btn-primary" onClick={saveUnverified} disabled={busy || !digits}>
               Зберегти
             </button>
-            <button type="button" className="btn-ghost" onClick={sendCode} disabled={busy || !digits}>
-              {busy ? "Надсилаємо…" : "Підтвердити SMS"}
-            </button>
+            {SMS_ENABLED && (
+              <button type="button" className="btn-ghost" onClick={sendCode} disabled={busy || !digits}>
+                {busy ? "Надсилаємо…" : "Підтвердити SMS"}
+              </button>
+            )}
             {user.phone && (
               <button type="button" className="btn-ghost" onClick={() => { setEditing(false); setPhone(formatPhone(user.phone!)); setError(null); }}>
                 Скасувати
@@ -1167,11 +1171,13 @@ function PhoneSection({ user }: TabProps) {
         <>
           <div className="phone-current">
             {user.phone ? formatPhone(user.phone) : "—"}{" "}
-            <span className={verified ? "phone-badge ok" : "phone-badge"}>{verified ? "✓ підтверджено" : "не підтверджено"}</span>
+            {(SMS_ENABLED || verified) && (
+              <span className={verified ? "phone-badge ok" : "phone-badge"}>{verified ? "✓ підтверджено" : "не підтверджено"}</span>
+            )}
           </div>
           {error && <div className="auth-error">{error}</div>}
           <div className="phone-section-actions">
-            {!verified && (
+            {SMS_ENABLED && !verified && (
               <button type="button" className="btn-primary" onClick={sendCode} disabled={busy}>
                 Підтвердити
               </button>

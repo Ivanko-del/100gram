@@ -4,6 +4,7 @@ import { useAuth } from "../context/AuthContext";
 import { firebaseConfigured } from "../firebase";
 import { createAuthAccount, discardUnfinishedAccount, finishRegistration } from "../data/firestore-api";
 import { normalizePhone } from "../utils/phone";
+import { SMS_ENABLED } from "../constants";
 
 const USERNAME_RE = /^[a-zA-Z0-9_]{3,24}$/;
 
@@ -98,7 +99,9 @@ export default function Register() {
               onChange={(e) => setPhone(e.target.value)}
               placeholder="+380 67 123 45 67"
             />
-            <span className="auth-optional">Підтвердити SMS-кодом можна пізніше в Налаштуваннях</span>
+            <span className="auth-optional">
+              {SMS_ENABLED ? "Підтвердити SMS-кодом можна пізніше в Налаштуваннях" : "За номером тебе зможуть знайти друзі"}
+            </span>
           </label>
           <label>
             Email

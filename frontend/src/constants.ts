@@ -60,6 +60,13 @@ export const BADGE_COLORS = ["#f0a72a", "#e17076", "#8774e1", "#54cb68", "#6ab2f
 /** The one hardcoded site administrator - matched against firestore.rules'
  * own hardcoded check on usernameLower, so this can never be self-granted
  * client-side (see isSiteAdmin() in firestore.rules). */
+/** SMS-коди (вхід за номером і підтвердження номера) через Firebase Phone Auth
+ * працюють лише на платному плані Blaze - на безкоштовному Spark Firebase їх не
+ * надсилає. Вимкнено, щоб застосунок повністю працював безкоштовно; номер
+ * телефону однаково зберігається й працює для пошуку друзів. Перейшов на
+ * Blaze і ввімкнув Phone-провайдер - постав true. */
+export const SMS_ENABLED = false;
+
 export const SITE_ADMIN_USERNAME = "theivankoo";
 
 export function isSiteAdmin(username: string | undefined | null): boolean {

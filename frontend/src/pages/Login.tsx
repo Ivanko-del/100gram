@@ -7,6 +7,7 @@ import { requestPasswordReset, requireProfileAfterPhoneLogin } from "../data/fir
 import { phoneAuthError, sendSignInCode } from "../data/phone-auth";
 import { normalizePhone } from "../utils/phone";
 import SmsCodeStep from "../components/SmsCodeStep";
+import { SMS_ENABLED } from "../constants";
 
 type Mode = "email" | "phone" | "reset";
 
@@ -113,7 +114,7 @@ export default function Login() {
 
         {!firebaseConfigured && <div className="auth-error">Firebase ще не налаштований — see firebase.ts</div>}
 
-        {mode !== "reset" && (
+        {SMS_ENABLED && mode !== "reset" && (
         <div className="auth-tabs modal-tabs">
           <button type="button" className={mode === "email" ? "active" : ""} onClick={() => switchMode("email")}>
             ✉️ Email
