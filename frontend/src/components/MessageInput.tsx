@@ -9,9 +9,11 @@ import {
   useRef,
   useState,
 } from "react";
-import { BarChart3, Image as ImageIcon, Send, X } from "lucide-react";
+import { BarChart3, Image as ImageIcon, Mic, Send, Trash2, X } from "lucide-react";
 import { DataError } from "../data/firestore-api";
-import { compressImageToDataUrl } from "../utils/image";
+import { compressMessagePhoto } from "../utils/image";
+import { useVoiceRecorder } from "../hooks/useVoiceRecorder";
+import { MAX_VOICE_SECONDS, formatVoiceTime } from "../utils/voice";
 import { isEnterSends } from "../utils/prefs";
 import { clearDraft, flushAllDrafts, getDraft, scheduleDraftSave, setDraft } from "../utils/drafts";
 import { MAX_MESSAGE_LENGTH, MAX_POLL_OPTIONS, MIN_POLL_OPTIONS } from "../constants";
@@ -21,6 +23,9 @@ interface Props {
   onSend: (content: string) => void;
   onSendImage: (url: string) => void;
   onSendPoll?: (question: string, options: string[]) => void;
+  /** a finished voice recording (base64 data URL + whole seconds); the mic
+   * button shows only when this is given */
+  onSendVoice?: (dataUrl: string, durationSec: number) => void;
   onTyping: (isTyping: boolean) => void;
   disabled?: boolean;
   /** Identifies the chat whose unsent text should be kept as a draft
@@ -51,7 +56,7 @@ function draggingFiles(e: DragEvent): boolean {
   return Array.from(e.dataTransfer?.types ?? []).includes("Files");
 }
 
-export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping, disabled, draftKey }: Props) {
+export default function MessageInput({ onSend, onSendImage, onSendPoll, onSendVoice, onTyping, disabled, draftKey }: Props) {
   const [value, setValue] = useState(() => (draftKey ? getDraft(draftKey) : ""));
   const [showGifInput, setShowGifInput] = useState(false);
   const [gifUrl, setGifUrl] = useState("");
@@ -68,6 +73,15 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
   // *previous* key, so it must not close over a stale value too).
   const valueRef = useRef(value);
   valueRef.current = value;
+  const voice = useVoiceRecorder({
+    onComplete: (dataUrl, durationSec) => {
+      setMediaError(null);
+      onSendVoice?.(dataUrl, durationSec);
+    },
+    onError: (msg) => setMediaError(msg),
+  });
+  const voiceActive = voice.state !== "idle";
+  const { cancel: cancelVoice } = voice;
 
   // Chat switch without remount: persist the outgoing chat's text right away
   // (cleanup runs with the old key), then load the incoming chat's draft.
@@ -76,8 +90,30 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
     if (!draftKey) return;
     setValue(getDraft(draftKey));
     setMediaError(null);
-    return () => setDraft(draftKey, valueRef.current);
-  }, [draftKey]);
+    return () => {
+      setDraft(draftKey, valueRef.current);
+      // a half-made recording never follows you into another chat
+      cancelVoice();
+    };
+  }, [draftKey, cancelVoice]);
+
+  // losing the right to post (muted, blocked...) mid-recording drops it too
+  useEffect(() => {
+    if (disabled) cancelVoice();
+  }, [disabled, cancelVoice]);
+
+  // Escape while recording = cancel (the chat's own Escape handler checks
+  // defaultPrevented, so it won't also drop the reply)
+  useEffect(() => {
+    if (!voiceActive) return;
+    function onKey(e: globalThis.KeyboardEvent) {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      cancelVoice();
+    }
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [voiceActive, cancelVoice]);
 
   // Don't lose a still-debounced draft when the tab is closed / backgrounded.
   useEffect(() => {
@@ -156,7 +192,7 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
     setUploadingPhoto(true);
     try {
       for (const file of images.slice(0, MAX_IMAGES_PER_BATCH)) {
-        const dataUrl = await compressImageToDataUrl(file, 900, 0.75);
+        const dataUrl = await compressMessagePhoto(file);
         onSendImage(dataUrl);
       }
       if (images.length > MAX_IMAGES_PER_BATCH) {
@@ -342,6 +378,46 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
           </div>
         </form>
       )}
+      {voiceActive ? (
+        <div className="message-input-bar voice-recording-bar" role="group" aria-label="Запис голосового повідомлення">
+          <button
+            type="button"
+            className="icon-btn voice-cancel-btn"
+            onClick={voice.cancel}
+            aria-label="Скасувати запис"
+            title="Скасувати (Esc)"
+          >
+            <Trash2 size={18} />
+            <span>Скасувати</span>
+          </button>
+          <div className="voice-rec-status" aria-live="polite">
+            <span className={`voice-rec-dot${voice.state === "recording" ? " live" : ""}`} aria-hidden="true" />
+            {voice.state === "starting" ? (
+              <span className="voice-rec-label">Доступ до мікрофона…</span>
+            ) : voice.state === "processing" ? (
+              <span className="voice-rec-label">Обробка…</span>
+            ) : (
+              <span className="voice-rec-time">
+                {formatVoiceTime(voice.elapsedMs / 1000)}
+                <span className="voice-rec-limit"> / {formatVoiceTime(MAX_VOICE_SECONDS)}</span>
+              </span>
+            )}
+          </div>
+          <div className="voice-rec-meter" aria-hidden="true">
+            <div style={{ width: `${Math.min(100, (voice.elapsedMs / (MAX_VOICE_SECONDS * 1000)) * 100)}%` }} />
+          </div>
+          <button
+            type="button"
+            className="send-btn"
+            onClick={voice.stop}
+            disabled={voice.state !== "recording"}
+            aria-label="Надіслати голосове повідомлення"
+            title="Зупинити й надіслати"
+          >
+            <Send size={18} />
+          </button>
+        </div>
+      ) : (
       <form className="message-input-bar" onSubmit={submit}>
         <label className="icon-btn message-media-btn" title="Надіслати фото (можна також вставити Ctrl+V або перетягнути)">
           {uploadingPhoto ? "…" : <ImageIcon size={17} />}
@@ -379,17 +455,34 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
           onPaste={onPaste}
           disabled={disabled}
         />
-        <button
-          className="send-btn"
-          type="submit"
-          aria-label="Надіслати"
-          disabled={disabled || !value.trim()}
-          // Keep the textarea focused (and the mobile keyboard open) when tapping send.
-          onMouseDown={(e) => e.preventDefault()}
-        >
-          <Send size={18} />
-        </button>
+        {onSendVoice && !value.trim() ? (
+          <button
+            className="send-btn mic-btn"
+            type="button"
+            aria-label="Записати голосове повідомлення"
+            title={`Записати голосове (до ${MAX_VOICE_SECONDS} с)`}
+            disabled={disabled}
+            onClick={() => {
+              setMediaError(null);
+              void voice.start();
+            }}
+          >
+            <Mic size={19} />
+          </button>
+        ) : (
+          <button
+            className="send-btn"
+            type="submit"
+            aria-label="Надіслати"
+            disabled={disabled || !value.trim()}
+            // Keep the textarea focused (and the mobile keyboard open) when tapping send.
+            onMouseDown={(e) => e.preventDefault()}
+          >
+            <Send size={18} />
+          </button>
+        )}
       </form>
+      )}
     </div>
   );
 }

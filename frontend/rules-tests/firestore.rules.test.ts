@@ -147,6 +147,77 @@ describe("chats/messages create", () => {
     await assertFails(put(msg({ senderUid: "bob" })));
     await assertFails(put(msg({ senderUid: "eve" }), "eve"));
   });
+
+  const voice = (over: Record<string, unknown> = {}) =>
+    msg({ type: "voice", content: "data:audio/webm;codecs=opus;base64,GkXfo0AgQoaBAUL3gQFC8oEEQvOBCEKC", duration: 7, ...over });
+  it("accepts a voice message (webm/opus, mp4, ogg) with a duration of 0..61 s", async () => {
+    await assertSucceeds(put(voice()));
+    await assertSucceeds(setDoc(doc(as("alice"), "chats/dm/messages/m2"), voice({ content: "data:audio/mp4;base64,AAAAHGZ0eXBNNEEg", duration: 60 })));
+    await assertSucceeds(setDoc(doc(as("alice"), "chats/dm/messages/m3"), voice({ content: "data:audio/ogg;codecs=opus;base64,T2dnUw==", duration: 0 })));
+    await assertSucceeds(setDoc(doc(as("alice"), "chats/dm/messages/m4"), voice({ duration: 61, replyTo: { id: "m1", name: "A", text: "", type: "voice" } })));
+    await assertSucceeds(setDoc(doc(as("alice"), "chats/dm/messages/m5"), voice({ content: "data:audio/webm;base64," + "A".repeat(600_000), duration: 59.5 })));
+  });
+  it("rejects a voice message that is not inline base64 audio", async () => {
+    await assertFails(put(voice({ content: "data:image/jpeg;base64,AAAA" })));
+    await assertFails(put(voice({ content: "https://example.com/a.webm" })));
+    await assertFails(put(voice({ content: "data:audio/webm,rawbytes" })));
+    await assertFails(put(voice({ content: "data:audio/webm;base64,AAAA<script>" })));
+    await assertFails(put(voice({ content: "data:audio/webm;base64," + "A".repeat(700_001) })));
+  });
+  it("rejects a voice message without a sane duration", async () => {
+    const { duration: _d, ...noDuration } = voice();
+    void _d;
+    await assertFails(put(noDuration));
+    await assertFails(put(voice({ duration: "7" })));
+    await assertFails(put(voice({ duration: -1 })));
+    await assertFails(put(voice({ duration: 62 })));
+  });
+  it("muted members cannot send voice either", async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await updateDoc(doc(ctx.firestore(), "chats/dm"), { mutedUids: ["alice"] });
+    });
+    await assertFails(put(voice()));
+  });
+});
+
+describe("multi-select: batched message delete", () => {
+  beforeEach(async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, "chats/grp"), { memberUids: ["alice", "bob"], adminUids: ["alice"], isGroup: true, readBy: {} });
+      const old = Timestamp.fromDate(new Date("2024-01-01"));
+      for (const [chat, id, sender] of [
+        ["dm", "a1", "alice"], ["dm", "a2", "alice"], ["dm", "b1", "bob"],
+        ["grp", "a1", "alice"], ["grp", "b1", "bob"], ["grp", "b2", "bob"],
+      ]) {
+        await setDoc(doc(db, `chats/${chat}/messages/${id}`), { senderUid: sender, content: "x", type: "text", createdAt: old });
+      }
+    });
+  });
+  const del = (uid: string, chat: string, ids: string[]) => {
+    const db = as(uid);
+    const b = writeBatch(db);
+    for (const id of ids) b.delete(doc(db, `chats/${chat}/messages/${id}`));
+    return b.commit();
+  };
+
+  it("own messages go in one batch", async () => {
+    await assertSucceeds(del("alice", "dm", ["a1", "a2"]));
+  });
+  it("one foreign message fails the whole batch (nothing is deleted)", async () => {
+    await assertFails(del("alice", "dm", ["a1", "b1"]));
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const snap = await getDoc(doc(ctx.firestore(), "chats/dm/messages/a1"));
+      if (!snap.exists()) throw new Error("a1 was deleted by a failed batch");
+    });
+  });
+  it("a group admin may batch-delete members' messages; a plain member may not", async () => {
+    await assertFails(del("bob", "grp", ["a1", "b1"]));
+    await assertSucceeds(del("alice", "grp", ["a1", "b1", "b2"]));
+  });
+  it("a moderator may batch-delete anywhere", async () => {
+    await assertSucceeds(del("mod", "dm", ["a1", "b1"]));
+  });
 });
 
 describe("chats update: sendMessage batch, lastMessage, updatedAt", () => {

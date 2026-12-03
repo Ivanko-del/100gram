@@ -1,4 +1,11 @@
-import { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, useRef, useState } from "react";
+import {
+  KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   BarChart3,
@@ -7,6 +14,8 @@ import {
   Clock,
   Copy,
   Image as ImageIcon,
+  ListChecks,
+  Mic,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -25,6 +34,8 @@ import "../styles/bubble.css";
 import { messageStatus } from "../utils/messageStatus";
 import UserName from "./UserName";
 import MentionLink from "./MentionLink";
+import VoicePlayer from "./VoicePlayer";
+import { VOICE_LABEL } from "../utils/messagePreview";
 
 interface Props {
   message: ChatMessage;
@@ -57,6 +68,12 @@ interface Props {
   onMentionOpen?: (uid: string) => void;
   /** a @username in the text belongs to nobody */
   onMentionMissing?: (username: string) => void;
+  /** multi-select is on: a tap toggles this message instead of acting on it */
+  selectionMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (message: ChatMessage) => void;
+  /** "Вибрати" in the menu: start multi-select with this message */
+  onSelect?: (message: ChatMessage) => void;
 }
 
 /** Swipe distance (px) that triggers reply, and the max visual pull. */
@@ -74,7 +91,7 @@ type SwipeState = {
 };
 
 /** Selectors whose double-click keeps its native meaning (no quick reaction). */
-const NO_QUICK_REACT = "button, a, input, textarea, img, pre, code, .fmt-spoiler, .poll, .message-menu, .reaction-picker";
+const NO_QUICK_REACT = "button, a, input, textarea, img, pre, code, .fmt-spoiler, .poll, .voice-player, .message-menu, .reaction-picker";
 
 function formatTime(iso: string) {
   return new Date(iso).toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" });
@@ -104,6 +121,10 @@ export default function MessageBubble({
   onReport,
   onMentionOpen,
   onMentionMissing,
+  selectionMode = false,
+  selected = false,
+  onToggleSelect,
+  onSelect,
 }: Props) {
   const [confirming, setConfirming] = useState(false);
   const [picking, setPicking] = useState(false);
@@ -119,7 +140,16 @@ export default function MessageBubble({
   const suppressClickRef = useRef(false);
   const lastPointerTypeRef = useRef<string>("mouse");
   const reactions = Object.entries(message.reactions ?? {}).filter(([, uids]) => uids.length > 0);
-  const canSwipe = !!onReply && !editing;
+  // swipe-to-reply and double-click reactions are off while selecting
+  const canSwipe = !!onReply && !editing && !selectionMode;
+
+  // entering multi-select closes this bubble's open menu / picker
+  useEffect(() => {
+    if (!selectionMode) return;
+    setMenuOpen(false);
+    setPicking(false);
+    setConfirming(false);
+  }, [selectionMode]);
 
   // ---- swipe-to-reply (touch only; mouse/pen keep text selection intact) ----
   function applySwipe(dx: number) {
@@ -158,8 +188,8 @@ export default function MessageBubble({
   function onPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
     lastPointerTypeRef.current = e.pointerType;
     if (e.pointerType !== "touch" || !canSwipe) return;
-    // code blocks keep their native horizontal scroll
-    if (e.target instanceof Element && e.target.closest(".fmt-pre")) return;
+    // code blocks keep their native horizontal scroll, the voice seek bar its drag
+    if (e.target instanceof Element && e.target.closest(".fmt-pre, .voice-progress")) return;
     if (swipeRef.current) {
       // second finger: abandon the gesture (pinch etc.)
       endSwipe(false);
@@ -213,7 +243,7 @@ export default function MessageBubble({
 
   // ---- double-click = quick reaction (desktop) ----
   function onDoubleClick(e: ReactMouseEvent<HTMLDivElement>) {
-    if (!onReact || editing || lastPointerTypeRef.current === "touch") return;
+    if (!onReact || editing || selectionMode || lastPointerTypeRef.current === "touch") return;
     if (message.type === "poll") return;
     if (e.target instanceof Element && e.target.closest(NO_QUICK_REACT)) return;
     const emoji = REACTIONS_FREE[0];
@@ -236,11 +266,41 @@ export default function MessageBubble({
     onDelete(message.id);
   }
 
+  // While selecting, the whole row is one big checkbox: the capture
+  // handler swallows the click before buttons/links/players inside react.
+  function onRowClickCapture(e: ReactMouseEvent<HTMLDivElement>) {
+    if (!selectionMode) return;
+    e.preventDefault();
+    e.stopPropagation();
+    onToggleSelect?.(message);
+  }
+
+  function onRowKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
+    if (!selectionMode || e.target !== e.currentTarget) return;
+    if (e.key === " " || e.key === "Enter") {
+      e.preventDefault();
+      onToggleSelect?.(message);
+    }
+  }
+
+  const showActions = !selectionMode;
+
   return (
     <div
       id={`msg-${message.id}`}
-      className={`message-row ${isOwn ? "own" : ""} ${highlight ? "highlight" : ""} ${canSwipe ? "swipe-enabled" : ""}`}
+      className={`message-row ${isOwn ? "own" : ""} ${highlight ? "highlight" : ""} ${canSwipe ? "swipe-enabled" : ""}${selectionMode ? " selecting" : ""}${selected ? " selected" : ""}`}
+      onClickCapture={selectionMode ? onRowClickCapture : undefined}
+      onKeyDown={selectionMode ? onRowKeyDown : undefined}
+      role={selectionMode ? "checkbox" : undefined}
+      aria-checked={selectionMode ? selected : undefined}
+      aria-label={selectionMode ? `Вибрати повідомлення від ${message.sender.displayName}` : undefined}
+      tabIndex={selectionMode ? 0 : undefined}
     >
+      {selectionMode && (
+        <span className={`select-check${selected ? " on" : ""}`} aria-hidden="true">
+          {selected && <Check size={14} strokeWidth={3} />}
+        </span>
+      )}
       {swipeActive && (
         <div className="swipe-reply-icon" ref={replyIconRef} aria-hidden="true">
           <Reply size={18} />
@@ -281,6 +341,10 @@ export default function MessageBubble({
               {message.replyTo.type === "image" ? (
                 <>
                   <ImageIcon size={13} className="inline-icon" /> Фото
+                </>
+              ) : message.replyTo.type === "voice" ? (
+                <>
+                  <Mic size={13} className="inline-icon" /> {VOICE_LABEL}
                 </>
               ) : message.replyTo.type === "poll" ? (
                 <>
@@ -327,6 +391,8 @@ export default function MessageBubble({
                 document.body
               )}
           </>
+        ) : message.type === "voice" ? (
+          <VoicePlayer src={message.content} duration={message.duration} />
         ) : message.type === "poll" && message.poll ? (
           <PollView poll={message.poll} myUid={myUid} onVote={(idx) => onVote?.(message, idx)} />
         ) : editing ? (
@@ -372,17 +438,17 @@ export default function MessageBubble({
           {formatTime(message.createdAt)}
           {isOwn && peerReadAt !== undefined && <MessageTicks message={message} peerReadAt={peerReadAt} peerDeliveredAt={peerDeliveredAt} />}
         </div>
-        {onReact && (
+        {showActions && onReact && (
           <button type="button" className="message-react-btn" onClick={() => { setPicking((v) => !v); setMenuOpen(false); }} title="Реакція" aria-label="Додати реакцію">
             <SmilePlus size={14} />
           </button>
         )}
-        {(onReply || onForward || onEdit || canPin || (onReport && !isOwn)) && (
+        {showActions && (onReply || onForward || onEdit || canPin || onSelect || (onReport && !isOwn)) && (
           <button type="button" className="message-react-btn message-more-btn" onClick={() => { setMenuOpen((v) => !v); setPicking(false); }} title="Дії" aria-label="Дії з повідомленням">
             <MoreHorizontal size={14} />
           </button>
         )}
-        {menuOpen && (
+        {showActions && menuOpen && (
           <div className={`message-menu ${isOwn ? "own" : ""}`}>
             {onReply && (
               <button type="button" onClick={() => { setMenuOpen(false); onReply(message); }}>
@@ -419,9 +485,14 @@ export default function MessageBubble({
                 <Copy size={15} /> Копіювати
               </button>
             )}
+            {onSelect && (
+              <button type="button" onClick={() => { setMenuOpen(false); setPicking(false); onSelect(message); }}>
+                <ListChecks size={15} /> Вибрати
+              </button>
+            )}
           </div>
         )}
-        {picking && onReact && (
+        {showActions && picking && onReact && (
           <div className={`reaction-picker ${isOwn ? "own" : ""}`}>
             <div className="reaction-picker-row">
               {REACTIONS_FREE.map((e) => (
@@ -455,7 +526,7 @@ export default function MessageBubble({
             </div>
           </div>
         )}
-        {canDelete && (
+        {showActions && canDelete && (
           <button
             type="button"
             className={`message-delete-btn ${confirming ? "confirming" : ""}`}

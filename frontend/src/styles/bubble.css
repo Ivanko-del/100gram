@@ -203,3 +203,228 @@
     transition: none;
   }
 }
+
+/* ---- Voice message player ---- */
+.voice-player {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 210px;
+  max-width: 100%;
+  padding: 2px 0;
+}
+
+.voice-play-btn {
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 50%;
+  background: var(--accent-strong);
+  color: #fff;
+  cursor: pointer;
+  transition: transform 0.12s ease, filter 0.15s ease;
+}
+
+.voice-play-btn:hover {
+  filter: brightness(1.1);
+}
+
+.voice-play-btn:active {
+  transform: scale(0.94);
+}
+
+.voice-play-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* the triangle looks off-centre without a nudge */
+.voice-play-icon {
+  margin-left: 2px;
+}
+
+/* own bubbles are accent-coloured already: invert the button */
+.message-row.own .voice-play-btn {
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--accent-strong);
+}
+
+[data-theme="light"] .message-row.own .voice-play-btn {
+  background: var(--accent-strong);
+  color: #fff;
+}
+
+.voice-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.voice-progress {
+  --voice-track: color-mix(in srgb, var(--text-primary) 22%, transparent);
+  --voice-fill: var(--accent);
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  /* a horizontal drag here seeks; it must not scroll or swipe-to-reply */
+  touch-action: none;
+}
+
+.message-row.own .voice-progress {
+  --voice-track: rgba(255, 255, 255, 0.3);
+  --voice-fill: #fff;
+}
+
+[data-theme="light"] .message-row.own .voice-progress {
+  --voice-track: color-mix(in srgb, var(--accent-strong) 22%, transparent);
+  --voice-fill: var(--accent-strong);
+}
+
+.voice-progress:disabled {
+  cursor: default;
+}
+
+.voice-progress::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, var(--voice-fill) var(--voice-progress, 0%), var(--voice-track) var(--voice-progress, 0%));
+}
+
+.voice-progress::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border: none;
+  border-radius: 50%;
+  background: var(--voice-fill);
+  transition: transform 0.12s ease;
+}
+
+.voice-progress:active::-webkit-slider-thumb {
+  transform: scale(1.25);
+}
+
+.voice-progress::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--voice-track);
+}
+
+.voice-progress::-moz-range-progress {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--voice-fill);
+}
+
+.voice-progress::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: none;
+  border-radius: 50%;
+  background: var(--voice-fill);
+}
+
+.voice-progress:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.voice-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.message-row.own .voice-meta {
+  color: rgba(244, 246, 255, 0.72);
+}
+
+[data-theme="light"] .message-row.own .voice-meta {
+  color: var(--text-secondary);
+}
+
+.voice-time {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.voice-error {
+  color: var(--danger);
+  font-size: 11.5px;
+}
+
+.voice-player--broken {
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+}
+
+/* ---- Multi-select ---- */
+.message-row.selecting {
+  position: relative;
+  cursor: pointer;
+  border-radius: 12px;
+  /* room on the left for the check circle, on both sides of the chat */
+  padding-left: 38px;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color 0.15s ease;
+}
+
+.message-row.selecting .message-bubble {
+  pointer-events: none;
+}
+
+.message-row.selected {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.message-row.selecting:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.select-check {
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid color-mix(in srgb, var(--text-primary) 45%, transparent);
+  border-radius: 50%;
+  color: #fff;
+  transform: translateY(-50%);
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.select-check.on {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-row.selecting,
+  .select-check,
+  .voice-play-btn {
+    transition: none;
+  }
+}

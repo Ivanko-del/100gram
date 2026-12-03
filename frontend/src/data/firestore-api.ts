@@ -40,7 +40,9 @@ import { auth, db } from "../firebase";
 import { AVATAR_COLORS, TIER_META, TIER_RANK, WELCOME_BONUS, parseTier } from "../constants";
 import { clearChatLock } from "./chat-lock";
 import { OFFLINE_MESSAGE, isOfflineError, isOnline } from "../utils/offline";
-import { ChatFolder, ChatMessage, ChatSummary, PremiumPlan, PremiumTier, PublicUser, SiteRole, Report, User, UserBadge, WalletTransaction } from "../types";
+import { ChatFolder, ChatMessage, ChatSummary, MessageType, PremiumPlan, PremiumTier, PublicUser, SiteRole, Report, User, UserBadge, WalletTransaction } from "../types";
+import { lastMessagePreview } from "../utils/messagePreview";
+import { chunk } from "../utils/selection";
 import { ReportReason, clipReportText, getReportedIds, isReportReason, reportDocId, rememberReported } from "../utils/reports";
 
 export class DataError extends Error {}
@@ -816,7 +818,7 @@ function mapMessage(snap: { id: string; data: () => Record<string, unknown> }, c
     id: snap.id,
     chatId,
     content: d.content as string,
-    type: d.type === "image" ? "image" : d.type === "poll" ? "poll" : "text",
+    type: d.type === "image" || d.type === "poll" || d.type === "voice" ? d.type : "text",
     createdAt: tsToIso(d.createdAt),
     pending,
     sender: {
@@ -832,6 +834,7 @@ function mapMessage(snap: { id: string; data: () => Record<string, unknown> }, c
     replyTo: (d.replyTo as ChatMessage["replyTo"]) ?? null,
     forwardedFrom: (d.forwardedFrom as string) ?? null,
     poll: rawPoll ? { question: rawPoll.question, options: rawPoll.options, votes: rawPoll.votes ?? {} } : null,
+    duration: typeof d.duration === "number" ? d.duration : null,
   };
 }
 
@@ -867,19 +870,15 @@ export interface SendExtras {
   forwardedFrom?: string | null;
   /** only for type "poll" - votes always start empty, even when forwarding */
   poll?: { question: string; options: string[] };
-}
-
-function lastMessagePreview(type: "text" | "image" | "poll", content: string): string {
-  if (type === "image") return "📷 Фото";
-  if (type === "poll") return "📊 " + content;
-  return content;
+  /** only for type "voice" - recording length in whole seconds (0..60) */
+  duration?: number;
 }
 
 export async function sendMessage(
   chatId: string,
   sender: User,
   content: string,
-  type: "text" | "image" | "poll" = "text",
+  type: MessageType = "text",
   extras: SendExtras = {}
 ) {
   const chatRef = doc(db, "chats", chatId);
@@ -900,6 +899,8 @@ export async function sendMessage(
     ...(extras.replyTo ? { replyTo: extras.replyTo } : {}),
     ...(extras.forwardedFrom ? { forwardedFrom: extras.forwardedFrom } : {}),
     ...(extras.poll ? { poll: { question: extras.poll.question, options: extras.poll.options, votes: {} } } : {}),
+    // firestore.rules require a numeric duration on every voice message
+    ...(type === "voice" ? { duration: Math.max(0, Math.min(60, Math.round(extras.duration ?? 0))) } : {}),
   });
   batch.update(chatRef, {
     updatedAt: createdAt,
@@ -982,9 +983,37 @@ export async function editMessage(
 export async function deleteMessage(
   chatId: string,
   messageId: string,
-  newLast?: { type: "text" | "image" | "poll"; content: string; senderId: string; createdAt: string } | null
+  newLast?: PreviewSource | null
 ): Promise<void> {
   await deleteDoc(doc(db, "chats", chatId, "messages", messageId));
+  await repairPreview(chatId, newLast);
+}
+
+/** The message the chat-list preview should be rebuilt from after a delete. */
+export interface PreviewSource {
+  type: MessageType;
+  content: string;
+  senderId: string;
+  createdAt: string;
+}
+
+/** Firestore allows 500 writes per batch; stay well clear of it. */
+export const DELETE_BATCH_SIZE = 450;
+
+/** Deletes several messages at once (multi-select), in batches of at most
+ * DELETE_BATCH_SIZE. Same permission as a single delete, checked per message
+ * by firestore.rules - one forbidden message fails its whole batch. `newLast`
+ * works like in deleteMessage(). */
+export async function deleteMessages(chatId: string, messageIds: string[], newLast?: PreviewSource | null): Promise<void> {
+  for (const ids of chunk(messageIds, DELETE_BATCH_SIZE)) {
+    const batch = writeBatch(db);
+    for (const id of ids) batch.delete(doc(db, "chats", chatId, "messages", id));
+    await batch.commit();
+  }
+  await repairPreview(chatId, newLast);
+}
+
+async function repairPreview(chatId: string, newLast: PreviewSource | null | undefined): Promise<void> {
   if (newLast === undefined) return;
   // Best effort and separate from the delete: a moderator who is not a member
   // of the chat may delete but not touch the chat document.

@@ -118,11 +118,15 @@ export interface MessageSender {
   nameColor?: string | null;
 }
 
+/** What a message carries: plain/formatted text, a base64 photo (or a GIF
+ * link), a poll, or a base64 voice recording (`data:audio/...`). */
+export type MessageType = "text" | "image" | "poll" | "voice";
+
 export interface ChatMessage {
   id: string;
   chatId: string;
   content: string;
-  type: "text" | "image" | "poll";
+  type: MessageType;
   createdAt: string;
   /** true while the write is still local (queued/offline) - shown as ⏳ */
   pending?: boolean;
@@ -132,8 +136,11 @@ export interface ChatMessage {
   reactions: Record<string, string[]>;
   /** set only when type is "poll" */
   poll?: PollData | null;
+  /** voice messages: recording length in whole seconds (MediaRecorder's WebM
+   * output carries no duration header, so it is stored alongside) */
+  duration?: number | null;
   /** set when this message answers another one */
-  replyTo?: { id: string; name: string; text: string; type: "text" | "image" | "poll" } | null;
+  replyTo?: { id: string; name: string; text: string; type: MessageType } | null;
   /** original author's name when the message was forwarded */
   forwardedFrom?: string | null;
 }

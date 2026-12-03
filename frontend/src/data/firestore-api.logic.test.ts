@@ -49,7 +49,8 @@ vi.mock("firebase/firestore", () => ({
 
 vi.mock("../firebase", () => ({ auth: {}, db: {} }));
 
-import { DataError, ReportError, markChatDelivered, submitReport, transferGrams, buyPremium } from "./firestore-api";
+import { DELETE_BATCH_SIZE, DataError, ReportError, deleteMessages, markChatDelivered, sendMessage, submitReport, transferGrams, buyPremium } from "./firestore-api";
+import type { User } from "../types";
 import { reportDocId } from "../utils/reports";
 
 function stubStorage() {
@@ -197,5 +198,65 @@ describe("markChatDelivered", () => {
     fs.updateDoc.mockResolvedValue(undefined);
     await markChatDelivered("c", "u");
     expect(fs.updateDoc).toHaveBeenCalledTimes(1);
+  });
+});
+
+/** A fake writeBatch that records what each batch did. */
+function fakeBatches() {
+  const batches: { set: unknown[][]; update: unknown[][]; delete: unknown[][]; committed: boolean }[] = [];
+  fs.writeBatch.mockImplementation(() => {
+    const b = { set: [] as unknown[][], update: [] as unknown[][], delete: [] as unknown[][], committed: false };
+    batches.push(b);
+    return {
+      set: (...a: unknown[]) => void b.set.push(a),
+      update: (...a: unknown[]) => void b.update.push(a),
+      delete: (...a: unknown[]) => void b.delete.push(a),
+      commit: async () => {
+        b.committed = true;
+      },
+    };
+  });
+  return batches;
+}
+
+const sender = { id: "me", username: "me", displayName: "Me", avatarColor: "#fff", isPremium: false } as User;
+
+describe("sendMessage: voice", () => {
+  it("stores the duration (clamped to 0..60) and a voice preview, never the audio", async () => {
+    const batches = fakeBatches();
+    await sendMessage("c1", sender, "data:audio/webm;base64,AAAA", "voice", { duration: 75.4 });
+    const [msgRef, msg] = batches[0].set[0] as [unknown, Record<string, unknown>];
+    void msgRef;
+    expect(msg).toMatchObject({ type: "voice", content: "data:audio/webm;base64,AAAA", duration: 60 });
+    const chatPatch = batches[0].update[0][1] as { lastMessage: { content: string } };
+    expect(chatPatch.lastMessage.content).toBe("🎤 Голосове повідомлення");
+  });
+  it("a voice message without a duration still gets a number (rules require one)", async () => {
+    const batches = fakeBatches();
+    await sendMessage("c1", sender, "data:audio/webm;base64,AAAA", "voice");
+    expect((batches[0].set[0][1] as Record<string, unknown>).duration).toBe(0);
+  });
+  it("other types carry no duration", async () => {
+    const batches = fakeBatches();
+    await sendMessage("c1", sender, "hi", "text", { duration: 5 });
+    expect("duration" in (batches[0].set[0][1] as Record<string, unknown>)).toBe(false);
+  });
+});
+
+describe("deleteMessages", () => {
+  it("deletes in batches of at most DELETE_BATCH_SIZE", async () => {
+    const batches = fakeBatches();
+    const ids = Array.from({ length: 1000 }, (_, i) => "m" + i);
+    await deleteMessages("c1", ids);
+    expect(DELETE_BATCH_SIZE).toBeLessThanOrEqual(500);
+    expect(batches.map((b) => b.delete.length)).toEqual([450, 450, 100]);
+    expect(batches.every((b) => b.committed)).toBe(true);
+    expect(fs.updateDoc).not.toHaveBeenCalled();
+  });
+  it("clears the chat preview when told the chat is now empty", async () => {
+    fakeBatches();
+    fs.updateDoc.mockResolvedValue(undefined);
+    await deleteMessages("c1", ["a", "b"], null);
+    expect(fs.updateDoc).toHaveBeenCalledWith(expect.anything(), { lastMessage: null });
   });
 });

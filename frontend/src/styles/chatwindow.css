@@ -147,3 +147,105 @@
     animation: none;
   }
 }
+
+/* ---------- Multi-select header, toast, bulk delete confirmation ---------- */
+.selection-header {
+  gap: 6px;
+}
+
+.selection-count {
+  font-size: 16px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.selection-action {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.selection-action:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.selection-action.danger {
+  color: var(--danger);
+}
+
+.selection-action.danger:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.selection-action:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* phones: icon-only actions (the X on the left already cancels) */
+@media (max-width: 600px) {
+  .selection-action {
+    width: 38px;
+    padding: 0;
+    justify-content: center;
+  }
+  .selection-action span,
+  .selection-cancel {
+    display: none;
+  }
+}
+
+.chat-toast {
+  align-self: center;
+  margin: 0 0 6px;
+  padding: 6px 14px;
+  border-radius: 16px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 4px 14px -6px rgba(0, 0, 0, 0.5);
+  animation: chat-toast-in 0.18s ease-out;
+}
+
+@keyframes chat-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.confirm-card {
+  max-width: 380px;
+}
+
+.confirm-card h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-toast {
+    animation: none;
+  }
+}

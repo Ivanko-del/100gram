@@ -1,8 +1,10 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, Megaphone, Pin, Search, Users, VolumeX, X } from "lucide-react";
+import { ArrowLeft, Copy, Forward as ForwardIcon, Megaphone, Pin, Search, Trash2, Users, VolumeX, X } from "lucide-react";
 import {
+  type PreviewSource,
   deleteMessage,
+  deleteMessages,
   editMessage,
   markChatRead,
   pinMessage,
@@ -29,7 +31,16 @@ import UserProfileModal from "./UserProfileModal";
 import DateSeparator from "./DateSeparator";
 import ScrollToBottomButton from "./ScrollToBottomButton";
 import { findFirstUnreadIndex, formatDayLabel, groupByDay } from "../utils/dateGroups";
-import { stripFormatting } from "../utils/format";
+import { messageSummary, replyQuoteText } from "../utils/messagePreview";
+import {
+  canDeleteAll,
+  canDeleteMessage,
+  messagesWord,
+  orderSelected,
+  previewAfterDelete,
+  selectionCopyText,
+  toggleSelected,
+} from "../utils/selection";
 import "../styles/chatwindow.css";
 import ReportModal from "./ReportModal";
 
@@ -46,6 +57,12 @@ const NEAR_BOTTOM_PX = 200;
 const MAX_UNREAD_PAGE = 300;
 /** room left above the unread divider for the sticky date pill */
 const UNREAD_TOP_GAP = 52;
+/** at most this many messages forwarded in one go (each is its own write) */
+const MAX_FORWARD = 100;
+
+function toPreviewSource(m: ChatMessage): PreviewSource {
+  return { type: m.type, content: m.content, senderId: m.sender.id, createdAt: m.createdAt };
+}
 
 /** The reader's read marker, but only while the chat actually has news -
  * captured once per opened chat, before opening it moves the marker. */
@@ -70,7 +87,13 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [forwardMsg, setForwardMsg] = useState<ChatMessage | null>(null);
+  // messages being forwarded (one from the menu, or a multi-select), in chat order
+  const [forwardMsgs, setForwardMsgs] = useState<ChatMessage[] | null>(null);
+  // multi-select: null = off, otherwise the picked ids (tap order)
+  const [selectedIds, setSelectedIds] = useState<string[] | null>(null);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimer = useRef<number | null>(null);
   const [reportMsg, setReportMsg] = useState<ChatMessage | null>(null);
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const sentAt = useRef<number[]>([]);
@@ -118,6 +141,9 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
     setNewCount(0);
     setShowJump(false);
     setTypingUsers([]);
+    setSelectedIds(null);
+    setConfirmBulkDelete(false);
+    setForwardMsgs(null);
     typingSentAt.current = 0;
     freshOpen.current = true;
     nearBottom.current = true;
@@ -281,14 +307,23 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
     return () => list.removeEventListener("load", onImageLoad, true);
   }, [chat.id]);
 
-  // Escape: close the in-chat search first, then drop a pending reply.
+  // Escape: close the delete confirmation, leave multi-select, close the
+  // in-chat search, then drop a pending reply - one step per press.
   // Leaves it alone while a modal / photo viewer is open (they own Escape).
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (showMembers || profileUid || forwardMsg) return;
+      if (confirmBulkDelete) {
+        e.preventDefault();
+        setConfirmBulkDelete(false);
+        return;
+      }
+      if (showMembers || profileUid || forwardMsgs) return;
       if (document.querySelector(".modal-overlay, .lightbox-overlay, .drawer-overlay")) return;
-      if (searchOpen) {
+      if (selectedIds) {
+        e.preventDefault();
+        setSelectedIds(null);
+      } else if (searchOpen) {
         e.preventDefault();
         setSearchOpen(false);
         setSearchQuery("");
@@ -299,7 +334,13 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
     }
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [searchOpen, replyTo, showMembers, profileUid, forwardMsg]);
+  }, [searchOpen, replyTo, showMembers, profileUid, forwardMsgs, selectedIds, confirmBulkDelete]);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -333,20 +374,35 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
     return false;
   }
 
+  /** The pending reply as stored on the new message; clears the reply bar. */
+  function takeReply(): ChatMessage["replyTo"] {
+    const reply = replyTo
+      ? { id: replyTo.id, name: replyTo.sender.displayName, text: replyQuoteText(replyTo), type: replyTo.type }
+      : null;
+    setReplyTo(null);
+    return reply;
+  }
+
   function sendMessage(content: string) {
     if (!user || tooFast()) return;
     setSendError(null);
     clearUnreadDivider();
-    const reply = replyTo
-      ? {
-          id: replyTo.id,
-          name: replyTo.sender.displayName,
-          text: replyTo.type === "image" ? "" : replyTo.content.slice(0, 140),
-          type: replyTo.type,
-        }
-      : null;
-    setReplyTo(null);
-    sendMessageApi(chat.id, user, content, "text", { replyTo: reply }).catch((err) => setSendError(describeSendError(err)));
+    sendMessageApi(chat.id, user, content, "text", { replyTo: takeReply() }).catch((err) => setSendError(describeSendError(err)));
+  }
+
+  function sendVoice(dataUrl: string, durationSec: number) {
+    if (!user || tooFast()) return;
+    setSendError(null);
+    clearUnreadDivider();
+    sendMessageApi(chat.id, user, dataUrl, "voice", { replyTo: takeReply(), duration: durationSec }).catch((err) =>
+      setSendError(describeSendError(err))
+    );
+  }
+
+  function flashNotice(text: string) {
+    setNotice(text);
+    if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNotice(null), 2000);
   }
 
   function handleEdit(message: ChatMessage, text: string) {
@@ -357,17 +413,24 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   }
 
   function forwardTo(target: ChatSummary) {
-    if (!user || !forwardMsg) return;
-    const from = forwardMsg.forwardedFrom ?? forwardMsg.sender.displayName;
-    // Forwarding a poll resets the vote count - it travels as a fresh poll
-    // with the same question/options, not as a snapshot of someone's votes.
-    sendMessageApi(target.id, user, forwardMsg.content, forwardMsg.type, {
-      forwardedFrom: from,
-      ...(forwardMsg.type === "poll" && forwardMsg.poll
-        ? { poll: { question: forwardMsg.poll.question, options: forwardMsg.poll.options } }
-        : {}),
-    }).catch((err) => setSendError(describeSendError(err)));
-    setForwardMsg(null);
+    if (!user || !forwardMsgs) return;
+    const batch = forwardMsgs.slice(0, MAX_FORWARD);
+    // Not awaited one by one: Firestore applies queued writes in the order
+    // they were made (offline too), so the copies keep the original order.
+    for (const m of batch) {
+      const from = m.forwardedFrom ?? m.sender.displayName;
+      // Forwarding a poll resets the vote count - it travels as a fresh poll
+      // with the same question/options, not as a snapshot of someone's votes.
+      sendMessageApi(target.id, user, m.content, m.type, {
+        forwardedFrom: from,
+        ...(m.type === "poll" && m.poll ? { poll: { question: m.poll.question, options: m.poll.options } } : {}),
+        ...(m.type === "voice" ? { duration: m.duration ?? 0 } : {}),
+      }).catch((err) => setSendError(describeSendError(err)));
+    }
+    if (forwardMsgs.length > MAX_FORWARD) setSendError(`Переслано лише перші ${MAX_FORWARD} повідомлень`);
+    else if (batch.length > 1) flashNotice(`Переслано: ${batch.length}`);
+    setForwardMsgs(null);
+    setSelectedIds(null);
   }
 
   function jumpTo(messageId: string) {
@@ -458,20 +521,65 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
     toggleReaction(chat.id, message.id, user.id, emoji, mine, limit).catch((err) => setSendError(describeSendError(err)));
   }
 
+  /** What the chat-list preview becomes once `ids` are gone: deleting the
+   * newest message rolls it back; with a partly loaded history we cannot
+   * tell what came before, so it is left alone (undefined). */
+  function newLastAfterDelete(ids: string[]): PreviewSource | null | undefined {
+    const after = previewAfterDelete(messages, ids, messages.length >= pageSize);
+    return after === undefined ? undefined : after ? toPreviewSource(after) : null;
+  }
+
   function handleDelete(messageId: string) {
-    // deleting the newest message must also roll the chat-list preview back
-    const idx = messages.findIndex((m) => m.id === messageId);
-    const prev = messages[idx - 1];
-    // with a partly loaded history we cannot tell what came before, so leave the preview alone
-    const canRollBack = idx === messages.length - 1 && (!!prev || messages.length < pageSize);
-    const newLast = !canRollBack
-      ? undefined
-      : prev
-        ? { type: prev.type, content: prev.content, senderId: prev.sender.id, createdAt: prev.createdAt }
-        : null;
-    deleteMessage(chat.id, messageId, newLast).catch((err) => setSendError(describeSendError(err)));
+    deleteMessage(chat.id, messageId, newLastAfterDelete([messageId])).catch((err) => setSendError(describeSendError(err)));
     // a deleted message must not stay behind as a dangling pinned banner
     if (chat.pinnedMessageId === messageId && canPin) handleUnpin();
+  }
+
+  /* ---- multi-select ---- */
+
+  function startSelection(message: ChatMessage) {
+    setSelectedIds([message.id]);
+  }
+
+  function toggleSelection(message: ChatMessage) {
+    setSelectedIds((prev) => {
+      const next = toggleSelected(prev ?? [], message.id);
+      // unticking the last one leaves selection mode, like Telegram
+      return next.length > 0 ? next : null;
+    });
+  }
+
+  function exitSelection() {
+    setSelectedIds(null);
+    setConfirmBulkDelete(false);
+  }
+
+  function copySelected() {
+    const text = selectionCopyText(selectedMessages);
+    if (!text) return;
+    const done = () => {
+      flashNotice("Скопійовано");
+      exitSelection();
+    };
+    if (!navigator.clipboard?.writeText) {
+      setSendError("Браузер не дозволяє копіювати");
+      return;
+    }
+    navigator.clipboard.writeText(text).then(done, () => setSendError("Не вдалося скопіювати"));
+  }
+
+  function forwardSelected() {
+    if (selectedMessages.length > 0) setForwardMsgs(selectedMessages);
+  }
+
+  function deleteSelected() {
+    const ids = selectedMessages.map((m) => m.id);
+    setConfirmBulkDelete(false);
+    if (ids.length === 0 || !canDeleteSelection) return;
+    deleteMessages(chat.id, ids, newLastAfterDelete(ids)).catch((err) => setSendError(describeSendError(err)));
+    if (chat.pinnedMessageId && ids.includes(chat.pinnedMessageId) && canPin) handleUnpin();
+    setSelectedIds(null);
+    flashNotice(`Видалено: ${ids.length}`);
   }
 
   const query = searchQuery.trim().toLowerCase();
@@ -491,6 +599,13 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   // mirrored in firestore.rules' isPinChange() check.
   const canPin = !isGroup || isAdmin;
   const pinnedMessage = chat.pinnedMessageId ? messages.find((m) => m.id === chat.pinnedMessageId) : undefined;
+  const canDeleteMsg = (m: ChatMessage) =>
+    canDeleteMessage(m, { myUid: user?.id, isStaff: isAppAdmin, isGroup, isChatAdmin: isAdmin });
+  const selecting = selectedIds !== null;
+  const selectedSet = new Set(selectedIds ?? []);
+  const selectedMessages = selecting ? orderSelected(messages, selectedIds) : [];
+  const canCopySelection = selectionCopyText(selectedMessages) !== "";
+  const canDeleteSelection = canDeleteAll(selectedMessages, canDeleteMsg);
   const muted = !!user && (!!user.mutedGlobally || chat.mutedUids.includes(user.id));
   const canPost = (!isChannel || isAdmin) && !muted;
   const typingLabel = typingUsers.length > 0 ? `${typingUsers.join(", ")} друкує…` : null;
@@ -509,6 +624,52 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
 
   return (
     <section className="chat-window">
+      {selecting ? (
+        <header className="chat-window-header selection-header" aria-label="Вибрані повідомлення">
+          <button type="button" className="header-icon-btn" onClick={exitSelection} aria-label="Скасувати вибір" title="Скасувати (Esc)">
+            <X size={20} />
+          </button>
+          <span className="selection-count" aria-live="polite">
+            Вибрано: {selectedMessages.length}
+          </span>
+          <span className="header-spacer" />
+          <button
+            type="button"
+            className="selection-action"
+            onClick={copySelected}
+            disabled={!canCopySelection}
+            title={canCopySelection ? "Копіювати текст" : "Серед вибраних немає тексту"}
+            aria-label="Копіювати"
+          >
+            <Copy size={17} />
+            <span>Копіювати</span>
+          </button>
+          <button
+            type="button"
+            className="selection-action"
+            onClick={forwardSelected}
+            disabled={selectedMessages.length === 0}
+            aria-label="Переслати"
+          >
+            <ForwardIcon size={17} />
+            <span>Переслати</span>
+          </button>
+          <button
+            type="button"
+            className="selection-action danger"
+            onClick={() => setConfirmBulkDelete(true)}
+            disabled={!canDeleteSelection}
+            title={canDeleteSelection ? "Видалити вибрані" : "Серед вибраних є повідомлення, які ти не можеш видалити"}
+            aria-label="Видалити"
+          >
+            <Trash2 size={17} />
+            <span>Видалити</span>
+          </button>
+          <button type="button" className="selection-action selection-cancel" onClick={exitSelection}>
+            Скасувати
+          </button>
+        </header>
+      ) : (
       <header className="chat-window-header">
         <button className="mobile-back-btn" onClick={() => navigate("/")} aria-label="Назад до чатів">
           <ArrowLeft size={22} />
@@ -532,18 +693,13 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
           <Search size={20} />
         </button>
       </header>
+      )}
 
       {chat.pinnedMessageId && (
         <button type="button" className="pinned-banner" onClick={() => jumpTo(chat.pinnedMessageId!)}>
           <Pin size={16} className="pinned-banner-icon" />
           <span className="pinned-banner-text">
-            {pinnedMessage
-              ? pinnedMessage.type === "image"
-                ? "Фото"
-                : pinnedMessage.type === "poll"
-                  ? pinnedMessage.poll?.question ?? "Опитування"
-                  : stripFormatting(pinnedMessage.content)
-              : "Закріплене повідомлення"}
+            {pinnedMessage ? messageSummary(pinnedMessage) : "Закріплене повідомлення"}
           </span>
           {canPin && (
             <span
@@ -619,14 +775,18 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
                       message={m}
                       isOwn={isOwn}
                       showSender={showSender}
-                      canDelete={isOwn || isAppAdmin || (isGroup && isAdmin)}
+                      canDelete={canDeleteMsg(m)}
+                      selectionMode={selecting}
+                      selected={selectedSet.has(m.id)}
+                      onToggleSelect={toggleSelection}
+                      onSelect={startSelection}
                       onDelete={handleDelete}
                       myUid={user?.id}
                       isPremium={user?.isPremium}
                       onReact={handleReact}
                       onReply={canPost ? setReplyTo : undefined}
                       onEdit={handleEdit}
-                      onForward={setForwardMsg}
+                      onForward={(msg) => setForwardMsgs([msg])}
                       onJump={jumpTo}
                       highlight={highlightId === m.id}
                       peerReadAt={!isGroup && !chat.isSaved && chat.peerId ? chat.readBy[chat.peerId] ?? null : undefined}
@@ -649,6 +809,11 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
         {(showJump || newCount > 0) && <ScrollToBottomButton count={newCount} onClick={jumpToBottom} />}
       </div>
 
+      {notice && (
+        <div className="chat-toast" role="status" aria-live="polite">
+          {notice}
+        </div>
+      )}
       {sendError && <div className="auth-error chat-send-error" role="status" aria-live="polite">{sendError}</div>}
 
       {reportMsg && (
@@ -658,20 +823,56 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
           message={{
             chatId: chat.id,
             messageId: reportMsg.id,
-            text: reportMsg.type === "poll" ? reportMsg.poll?.question ?? "" : reportMsg.type === "image" ? "" : reportMsg.content,
+            text:
+              reportMsg.type === "poll"
+                ? reportMsg.poll?.question ?? ""
+                : reportMsg.type === "image" || reportMsg.type === "voice"
+                  ? ""
+                  : reportMsg.content,
           }}
           onClose={() => setReportMsg(null)}
         />
       )}
 
-      {forwardMsg && <ForwardModal chats={targets} onPick={forwardTo} onClose={() => setForwardMsg(null)} />}
+      {forwardMsgs && (
+        <ForwardModal chats={targets} count={forwardMsgs.length} onPick={forwardTo} onClose={() => setForwardMsgs(null)} />
+      )}
+
+      {confirmBulkDelete && (
+        <div className="modal-overlay" onClick={() => setConfirmBulkDelete(false)}>
+          <div
+            className="modal-card confirm-card"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="bulk-delete-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 id="bulk-delete-title">
+              Видалити {selectedMessages.length} {messagesWord(selectedMessages.length)}?
+            </h2>
+            <p className="settings-hint">
+              {chat.isSaved
+                ? "Цю дію не можна скасувати."
+                : "Вони зникнуть у всіх учасників чату. Цю дію не можна скасувати."}
+            </p>
+            <div className="confirm-actions">
+              <button type="button" className="btn-ghost" onClick={() => setConfirmBulkDelete(false)} autoFocus>
+                Скасувати
+              </button>
+              <button type="button" className="btn-primary btn-danger" onClick={deleteSelected}>
+                Видалити
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {replyTo && canPost && (
         <div className="reply-bar">
           <div className="reply-bar-body">
             <span className="reply-bar-name">Відповідь для {replyTo.sender.displayName}</span>
             <span className="reply-bar-text">
-              {replyTo.type === "image" ? "Фото" : replyTo.type === "poll" ? replyTo.content : stripFormatting(replyTo.content)}
+              {messageSummary(replyTo)}
             </span>
           </div>
           <button type="button" className="icon-btn" onClick={() => setReplyTo(null)} aria-label="Скасувати відповідь">
@@ -688,7 +889,15 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
           </button>
         </div>
       ) : canPost ? (
-        <MessageInput draftKey={chat.id} onSend={sendMessage} onSendImage={sendImage} onSendPoll={sendPoll} onTyping={handleTyping} disabled={!user} />
+        <MessageInput
+          draftKey={chat.id}
+          onSend={sendMessage}
+          onSendImage={sendImage}
+          onSendPoll={sendPoll}
+          onSendVoice={sendVoice}
+          onTyping={handleTyping}
+          disabled={!user}
+        />
       ) : muted ? (
         <div className="channel-readonly-note">
           <VolumeX size={14} className="inline-icon" /> Тебе заглушено {chat.mutedUids.includes(user?.id ?? "") ? "в цьому чаті" : ""}

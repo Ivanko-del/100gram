@@ -43,3 +43,116 @@
     animation: none;
   }
 }
+
+/* ---- Voice: mic button and the recording bar ---- */
+.send-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.voice-recording-bar {
+  align-items: center;
+}
+
+.voice-cancel-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 19px;
+  color: var(--danger);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.voice-cancel-btn:hover {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.voice-rec-status {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  color: var(--text-primary);
+}
+
+.voice-rec-time {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.voice-rec-limit {
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.voice-rec-label {
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.voice-rec-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--danger) 50%, transparent);
+}
+
+.voice-rec-dot.live {
+  background: var(--danger);
+  animation: voice-rec-pulse 1.2s ease-in-out infinite;
+}
+
+.voice-rec-meter {
+  flex: 1;
+  min-width: 20px;
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--text-primary) 12%, transparent);
+}
+
+.voice-rec-meter > div {
+  height: 100%;
+  background: var(--danger);
+  transition: width 0.2s linear;
+}
+
+@keyframes voice-rec-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+}
+
+@media (max-width: 480px) {
+  .voice-cancel-btn span {
+    display: none;
+  }
+  .voice-cancel-btn {
+    padding: 0 9px;
+  }
+  .voice-rec-limit {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-rec-dot.live {
+    animation: none;
+  }
+  .voice-rec-meter > div {
+    transition: none;
+  }
+}

@@ -286,13 +286,23 @@ service cloud.firestore {
         // Shape/size of a new message, mirroring sendMessage(): text and poll
         // questions are capped like MAX_MESSAGE_LENGTH (4000), an image is a
         // base64 data URL the client keeps under ~700 KB (cap 900 000 chars
-        // keeps the doc below Firestore's 1 MiB limit). createdAt is server time.
+        // keeps the doc below Firestore's 1 MiB limit). A voice message is a
+        // base64 data:audio/ URL (client cap ~600 KB, rules cap 700 000 chars)
+        // with its length in seconds (the client stops recording at 60).
+        // createdAt is server time.
+        function voiceShapeOk(d) {
+          return d.content.size() <= 700000
+            && d.content.matches('data:audio/[A-Za-z0-9.+-]+(;[A-Za-z0-9=.+-]+)*;base64,[A-Za-z0-9+/=]*')
+            && d.get('duration', null) is number
+            && d.duration >= 0 && d.duration <= 61;
+        }
         function messageShapeOk() {
           let d = request.resource.data;
           return d.content is string
-            && d.type in ['text', 'image', 'poll']
+            && d.type in ['text', 'image', 'poll', 'voice']
             && ((d.type == 'image' && d.content.size() <= 900000)
-              || (d.type != 'image' && d.content.size() <= 4000))
+              || (d.type == 'voice' && voiceShapeOk(d))
+              || (d.type in ['text', 'poll'] && d.content.size() <= 4000))
             && d.createdAt == request.time;
         }
         allow read: if isSignedIn() && request.auth.uid in chatData().memberUids;
