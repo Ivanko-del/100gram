@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   BarChart3,
@@ -18,7 +18,8 @@ import {
 } from "lucide-react";
 import { REACTIONS_FREE, REACTIONS_PREMIUM } from "../constants";
 import { ChatMessage } from "../types";
-import { renderWithMentions } from "../utils/mentions";
+import { renderFormatted, stripFormatting } from "../utils/format";
+import "../styles/bubble.css";
 import UserName from "./UserName";
 
 interface Props {
@@ -45,6 +46,23 @@ interface Props {
   onPin?: (message: ChatMessage) => void;
   onUnpin?: () => void;
 }
+
+/** Swipe distance (px) that triggers reply, and the max visual pull. */
+const SWIPE_THRESHOLD = 60;
+const SWIPE_MAX = 110;
+/** Movement (px) before we decide whether a gesture is horizontal or a scroll. */
+const SWIPE_SLOP = 10;
+
+type SwipeState = {
+  pointerId: number;
+  x0: number;
+  y0: number;
+  mode: "pending" | "swipe" | "off";
+  armed: boolean;
+};
+
+/** Selectors whose double-click keeps its native meaning (no quick reaction). */
+const NO_QUICK_REACT = "button, a, input, textarea, img, pre, code, .fmt-spoiler, .poll, .message-menu, .reaction-picker";
 
 function formatTime(iso: string) {
   return new Date(iso).toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" });
@@ -77,7 +95,121 @@ export default function MessageBubble({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.content);
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [swipeActive, setSwipeActive] = useState(false);
+  const [burst, setBurst] = useState<string | null>(null);
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const replyIconRef = useRef<HTMLDivElement>(null);
+  const swipeRef = useRef<SwipeState | null>(null);
+  const suppressClickRef = useRef(false);
+  const lastPointerTypeRef = useRef<string>("mouse");
   const reactions = Object.entries(message.reactions ?? {}).filter(([, uids]) => uids.length > 0);
+  const canSwipe = !!onReply && !editing;
+
+  // ---- swipe-to-reply (touch only; mouse/pen keep text selection intact) ----
+  function applySwipe(dx: number) {
+    const pull = Math.min(0, dx);
+    const dist = -pull;
+    const shown = dist <= SWIPE_THRESHOLD ? dist : Math.min(SWIPE_MAX, SWIPE_THRESHOLD + (dist - SWIPE_THRESHOLD) * 0.35);
+    if (bubbleRef.current) bubbleRef.current.style.transform = shown ? `translateX(${-shown}px)` : "";
+    const icon = replyIconRef.current;
+    if (icon) {
+      const p = Math.min(1, dist / SWIPE_THRESHOLD);
+      icon.style.opacity = String(p);
+      icon.style.transform = `translateY(-50%) scale(${0.5 + p * 0.5})`;
+      icon.classList.toggle("armed", dist >= SWIPE_THRESHOLD);
+    }
+  }
+
+  function endSwipe(commit: boolean) {
+    const st = swipeRef.current;
+    swipeRef.current = null;
+    if (!st || st.mode !== "swipe") return;
+    suppressClickRef.current = true;
+    const el = bubbleRef.current;
+    if (el) {
+      el.classList.remove("swiping");
+      el.classList.add("swipe-release");
+    }
+    applySwipe(0);
+    window.setTimeout(() => {
+      el?.classList.remove("swipe-release");
+      setSwipeActive(false);
+      suppressClickRef.current = false;
+    }, 260);
+    if (commit && st.armed) onReply?.(message);
+  }
+
+  function onPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    lastPointerTypeRef.current = e.pointerType;
+    if (e.pointerType !== "touch" || !canSwipe) return;
+    // code blocks keep their native horizontal scroll
+    if (e.target instanceof Element && e.target.closest(".fmt-pre")) return;
+    if (swipeRef.current) {
+      // second finger: abandon the gesture (pinch etc.)
+      endSwipe(false);
+      return;
+    }
+    swipeRef.current = { pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, mode: "pending", armed: false };
+  }
+
+  function onPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
+    const st = swipeRef.current;
+    if (!st || st.pointerId !== e.pointerId || st.mode === "off") return;
+    const dx = e.clientX - st.x0;
+    const dy = e.clientY - st.y0;
+    if (st.mode === "pending") {
+      if (Math.abs(dx) < SWIPE_SLOP && Math.abs(dy) < SWIPE_SLOP) return;
+      // mostly-vertical or rightward gestures belong to scrolling / the OS
+      if (dx >= 0 || Math.abs(dx) < Math.abs(dy) * 1.5) {
+        st.mode = "off";
+        return;
+      }
+      st.mode = "swipe";
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        /* pointer already gone */
+      }
+      bubbleRef.current?.classList.add("swiping");
+      setSwipeActive(true);
+    }
+    const armed = -dx >= SWIPE_THRESHOLD;
+    if (armed && !st.armed) {
+      try {
+        navigator.vibrate?.(10);
+      } catch {
+        /* vibration blocked */
+      }
+    }
+    st.armed = armed;
+    applySwipe(dx);
+  }
+
+  function onPointerUp(e: ReactPointerEvent<HTMLDivElement>) {
+    if (swipeRef.current?.pointerId !== e.pointerId) return;
+    endSwipe(true);
+  }
+
+  function onPointerCancel(e: ReactPointerEvent<HTMLDivElement>) {
+    if (swipeRef.current?.pointerId !== e.pointerId) return;
+    endSwipe(false);
+  }
+
+  // ---- double-click = quick reaction (desktop) ----
+  function onDoubleClick(e: ReactMouseEvent<HTMLDivElement>) {
+    if (!onReact || editing || lastPointerTypeRef.current === "touch") return;
+    if (message.type === "poll") return;
+    if (e.target instanceof Element && e.target.closest(NO_QUICK_REACT)) return;
+    const emoji = REACTIONS_FREE[0];
+    // the double-click also selected a word - drop that selection
+    window.getSelection()?.removeAllRanges();
+    const alreadyMine = !!myUid && (message.reactions?.[emoji] ?? []).includes(myUid);
+    onReact(message, emoji);
+    if (!alreadyMine) {
+      setBurst(emoji);
+      window.setTimeout(() => setBurst(null), 700);
+    }
+  }
 
   function onDeleteClick() {
     if (!confirming) {
@@ -89,8 +221,37 @@ export default function MessageBubble({
   }
 
   return (
-    <div id={`msg-${message.id}`} className={`message-row ${isOwn ? "own" : ""} ${highlight ? "highlight" : ""}`}>
-      <div className="message-bubble" style={!isOwn ? { borderTopLeftRadius: 4 } : { borderTopRightRadius: 4 }}>
+    <div
+      id={`msg-${message.id}`}
+      className={`message-row ${isOwn ? "own" : ""} ${highlight ? "highlight" : ""} ${canSwipe ? "swipe-enabled" : ""}`}
+    >
+      {swipeActive && (
+        <div className="swipe-reply-icon" ref={replyIconRef} aria-hidden="true">
+          <Reply size={18} />
+        </div>
+      )}
+      <div
+        ref={bubbleRef}
+        className="message-bubble"
+        style={!isOwn ? { borderTopLeftRadius: 4 } : { borderTopRightRadius: 4 }}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerCancel}
+        onClickCapture={(e) => {
+          // a finished swipe must not also "click" whatever was under the finger
+          if (suppressClickRef.current) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }}
+        onDoubleClick={onDoubleClick}
+      >
+        {burst && (
+          <span className="quick-react-burst" aria-hidden="true">
+            {burst}
+          </span>
+        )}
         {showSender && !isOwn && (
           <div className="message-sender" style={{ color: message.sender.nameColor ?? message.sender.avatarColor }}>
             <UserName name={message.sender.displayName} emoji={message.sender.emojiStatus} />
@@ -110,7 +271,7 @@ export default function MessageBubble({
                   <BarChart3 size={13} className="inline-icon" /> {message.replyTo.text}
                 </>
               ) : (
-                message.replyTo.text
+                stripFormatting(message.replyTo.text)
               )}
             </span>
           </button>
@@ -170,7 +331,7 @@ export default function MessageBubble({
           </form>
         ) : (
           <div className="message-content">
-            {renderWithMentions(message.content)}
+            {renderFormatted(message.content)}
             {message.editedAt && <span className="message-edited"> (ред.)</span>}
           </div>
         )}

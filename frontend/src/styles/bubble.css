@@ -1,0 +1,205 @@
+/* ---------- Message bubble extras: formatting, spoilers, swipe-to-reply ----------
+ * Imported from components/MessageBubble.tsx. Colours come from the theme
+ * variables in index.css (--text-primary flips between dark/light), so every
+ * rule here works in both themes and with every accent. */
+
+/* ---- Lightweight formatting ---- */
+.fmt-bold {
+  font-weight: 700;
+}
+
+.fmt-italic {
+  font-style: italic;
+}
+
+.fmt-strike {
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+}
+
+.fmt-code,
+.fmt-pre {
+  font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+.fmt-code {
+  font-size: 0.88em;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+  color: var(--accent);
+  white-space: pre-wrap;
+  word-break: break-word;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.fmt-pre {
+  display: block;
+  margin: 4px 0;
+  padding: 7px 10px 8px;
+  max-width: 100%;
+  overflow-x: auto;
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: pre;
+  word-break: normal;
+  tab-size: 4;
+}
+
+.fmt-pre code {
+  font: inherit;
+  background: none;
+  padding: 0;
+}
+
+.fmt-pre-lang {
+  display: block;
+  margin-bottom: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ---- Spoiler: hidden behind a blurred, shimmering dot pattern until tapped ---- */
+.fmt-spoiler {
+  border-radius: 4px;
+  cursor: pointer;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: color 0.25s ease, text-shadow 0.25s ease, background-color 0.25s ease;
+}
+
+.fmt-spoiler:not(.revealed) {
+  color: transparent;
+  text-shadow: 0 0 7px color-mix(in srgb, var(--text-primary) 75%, transparent);
+  background-color: color-mix(in srgb, var(--text-primary) 9%, transparent);
+  background-image: radial-gradient(circle, color-mix(in srgb, var(--text-primary) 55%, transparent) 0.8px, transparent 1.2px);
+  background-size: 5px 5px;
+  animation: fmt-spoiler-shimmer 1.6s linear infinite;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* nested links/mentions/code stay hidden and can't be clicked through */
+.fmt-spoiler:not(.revealed) * {
+  color: transparent !important;
+  text-shadow: inherit;
+  background: none !important;
+  text-decoration-color: transparent;
+  pointer-events: none;
+}
+
+.fmt-spoiler.revealed {
+  cursor: text;
+}
+
+.fmt-spoiler:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@keyframes fmt-spoiler-shimmer {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 5px -5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fmt-spoiler:not(.revealed) {
+    animation: none;
+  }
+}
+
+/* ---- Swipe-to-reply (touch) ---- */
+.message-row.swipe-enabled {
+  position: relative;
+}
+
+/* let the browser keep vertical scrolling + pinch-zoom; horizontal moves are ours */
+.message-row.swipe-enabled .message-bubble {
+  touch-action: pan-y pinch-zoom;
+}
+
+/* code blocks scroll horizontally, so give them back native panning */
+.message-row.swipe-enabled .message-bubble:has(.fmt-pre) {
+  touch-action: auto;
+}
+
+.message-bubble.swiping {
+  user-select: none;
+  -webkit-user-select: none;
+  will-change: transform;
+}
+
+.message-bubble.swipe-release {
+  transition: transform 0.25s cubic-bezier(0.2, 0.9, 0.3, 1.25);
+}
+
+.swipe-reply-icon {
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--text-primary) 14%, transparent);
+  color: var(--text-primary);
+  opacity: 0;
+  transform: translateY(-50%) scale(0.5);
+  pointer-events: none;
+  transition: background-color 0.15s ease, color 0.15s ease, opacity 0.2s ease;
+}
+
+.swipe-reply-icon.armed {
+  background: var(--accent-strong);
+  color: #fff;
+}
+
+/* ---- Double-click quick reaction ---- */
+.quick-react-burst {
+  position: absolute;
+  z-index: 9;
+  left: 50%;
+  top: 50%;
+  font-size: 34px;
+  line-height: 1;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  animation: quick-react-pop 0.7s ease-out forwards;
+}
+
+@keyframes quick-react-pop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.3);
+  }
+  30% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.25);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -110%) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quick-react-burst {
+    animation-duration: 0.01s;
+  }
+  .message-bubble.swipe-release {
+    transition: none;
+  }
+}

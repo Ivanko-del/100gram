@@ -1,7 +1,9 @@
 import { Fragment, ReactNode } from "react";
 
-const MENTION_SRC = "@[a-zA-Z0-9_]{3,32}";
-const URL_SRC = "(?:https?://|www\\.)[^\\s<]+[^\\s<.,:;!?'\")\\]]";
+/** Regex sources shared with utils/format.tsx so mention/link detection stays
+ * identical between plain and formatted rendering. */
+export const MENTION_SRC = "@[a-zA-Z0-9_]{3,32}";
+export const URL_SRC = "(?:https?://|www\\.)[^\\s<]+[^\\s<.,:;!?'\")\\]]";
 const MENTION_RE = new RegExp(`^${MENTION_SRC}$`);
 const URL_RE = new RegExp(`^${URL_SRC}$`);
 const TOKEN_RE = new RegExp(`(${MENTION_SRC}|${URL_SRC})`, "g");
