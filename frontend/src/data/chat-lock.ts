@@ -1,5 +1,6 @@
 import { arrayRemove, arrayUnion, deleteDoc, doc, onSnapshot, setDoc } from "firebase/firestore";
 import { db } from "../firebase";
+import { strArr } from "./sanitize";
 
 /** Per-user chat lock: an optional password, plus which chats are locked
  * (need the password to open) and which are hidden (out of the list, found
@@ -38,10 +39,10 @@ export function subscribeChatLock(uid: string, cb: (lock: ChatLock) => void) {
     (snap) => {
       const d = snap.exists() ? snap.data() : {};
       cb({
-        salt: d.salt as string | undefined,
-        hash: d.hash as string | undefined,
-        locked: (d.locked as string[]) ?? [],
-        hidden: (d.hidden as string[]) ?? [],
+        salt: typeof d.salt === "string" ? d.salt : undefined,
+        hash: typeof d.hash === "string" ? d.hash : undefined,
+        locked: strArr(d.locked),
+        hidden: strArr(d.hidden),
       });
     },
     () => cb(EMPTY)

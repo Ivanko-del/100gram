@@ -65,7 +65,7 @@ const UNREAD_TOP_GAP = 52;
 const MAX_FORWARD = 100;
 
 function toPreviewSource(m: ChatMessage): PreviewSource {
-  return { type: m.type, content: m.content, senderId: m.sender.id, createdAt: m.createdAt };
+  return { id: m.id, type: m.type, content: m.content, senderId: m.sender.id, createdAt: m.createdAt };
 }
 
 /** The reader's read marker, but only while the chat actually has news -

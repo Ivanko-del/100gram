@@ -6,6 +6,10 @@ const fs = vi.hoisted(() => ({
   updateDoc: vi.fn(),
   runTransaction: vi.fn(),
   writeBatch: vi.fn(),
+  onSnapshot: vi.fn(),
+  getDocs: vi.fn(),
+  // a plain function: vi.resetAllMocks() must not wipe its return value
+  deleteField: () => "DELETE_FIELD",
 }));
 
 vi.mock("firebase/auth", () => ({
@@ -27,15 +31,14 @@ vi.mock("firebase/firestore", () => ({
   arrayUnion: vi.fn(),
   collection: (...a: unknown[]) => ({ collection: a }),
   deleteDoc: vi.fn(),
-  deleteField: vi.fn(),
+  deleteField: fs.deleteField,
   doc: (...a: unknown[]) => ({ doc: a }),
   endAt: vi.fn(),
   getDoc: fs.getDoc,
   getCountFromServer: vi.fn(),
-  getDocs: vi.fn(),
-  increment: vi.fn(),
+  getDocs: fs.getDocs,
   limit: vi.fn(),
-  onSnapshot: vi.fn(),
+  onSnapshot: fs.onSnapshot,
   orderBy: vi.fn(),
   query: vi.fn(),
   runTransaction: fs.runTransaction,
@@ -49,9 +52,13 @@ vi.mock("firebase/firestore", () => ({
 
 vi.mock("../firebase", () => ({ auth: {}, db: {} }));
 
-import { DELETE_BATCH_SIZE, DataError, ReportError, deleteMessages, markChatDelivered, sendMessage, submitReport, transferGrams, buyPremium } from "./firestore-api";
-import type { User } from "../types";
+import {
+  DELETE_BATCH_SIZE, DataError, ReportError, deleteMessages, markChatDelivered, sendMessage, submitReport, transferGrams, buyPremium,
+  ensurePrivateProfileMigrated, setChatPinned, setChatPublic, subscribeChats, subscribeMessages, subscribeTransactions, touchLastSeen, updateProfile,
+} from "./firestore-api";
+import type { ChatMessage, ChatSummary, User, WalletTransaction } from "../types";
 import { reportDocId } from "../utils/reports";
+import { auth } from "../firebase";
 
 function stubStorage() {
   const store = new Map<string, string>();
@@ -258,5 +265,161 @@ describe("deleteMessages", () => {
     fs.updateDoc.mockResolvedValue(undefined);
     await deleteMessages("c1", ["a", "b"], null);
     expect(fs.updateDoc).toHaveBeenCalledWith(expect.anything(), { lastMessage: null });
+  });
+});
+
+/** Feeds one fake snapshot of `docs` to the listener a subscribe* call registered. */
+function emitDocs(docs: { id: string; data: Record<string, unknown> }[]) {
+  const onNext = fs.onSnapshot.mock.calls[0].find((a: unknown) => typeof a === "function") as (snap: unknown) => void;
+  onNext({
+    docs: docs.map((d) => ({ id: d.id, data: () => d.data, metadata: { hasPendingWrites: false } })),
+  });
+}
+
+describe("#4 defensive mapping of untrusted documents", () => {
+  it("a chat with junk fields maps to safe strings/arrays", () => {
+    let out: ChatSummary[] = [];
+    subscribeChats("me", (c) => (out = c));
+    emitDocs([
+      {
+        id: "grp_1",
+        data: {
+          isGroup: true, name: {}, description: 5, avatarUrl: [], memberUids: ["me", 7, "x"], adminUids: "me", mutedUids: [null],
+          memberProfiles: { me: { displayName: { a: 1 }, username: "me" }, x: 5 }, lastMessage: { content: 5, senderUid: {} },
+          readBy: "x", inviteCode: 1, pinnedMessageId: {},
+        },
+      },
+      { id: "dm_me_y", data: { memberUids: ["me", "y"], memberProfiles: { y: { displayName: ["evil"], avatarColor: 3 } }, lastMessage: "x" } },
+    ]);
+    const [dm, g] = out.sort((a, b) => a.id.localeCompare(b.id));
+    expect(dm.name).toBe("y");
+    expect(dm.avatarColor).toBe("#999");
+    expect(dm.lastMessage).toBeNull();
+    expect(g.name).toBe("Група");
+    expect(g.description).toBeNull();
+    expect(g.avatarUrl).toBeNull();
+    expect(g.members.map((m) => m.id)).toEqual(["me", "x"]);
+    expect(g.members[0].displayName).toBe("me");
+    expect(g.members[1].displayName).toBe("x");
+    expect(g.adminUids).toEqual([]);
+    expect(g.mutedUids).toEqual([]);
+    expect(g.lastMessage).toEqual({ content: "", senderId: "", createdAt: expect.any(String) });
+    expect(g.readBy).toEqual({});
+    expect(g.inviteCode).toBeNull();
+    expect(g.pinnedMessageId).toBeNull();
+  });
+
+  it("a message with junk fields maps to safe values", () => {
+    let out: ChatMessage[] = [];
+    subscribeMessages("c", (m) => (out = m));
+    emitDocs([
+      {
+        id: "m1",
+        data: {
+          content: 5, type: "html", senderUid: {}, senderDisplayName: null, senderUsername: "bob",
+          reactions: { "👍": null, "❤️": ["u", 1] }, replyTo: { id: 1, name: {}, text: "t", type: "x" }, forwardedFrom: {},
+          poll: { question: 5, options: ["a", 2], votes: { "0": 5, "1": ["u"] } }, duration: "9",
+        },
+      },
+    ]);
+    const m = out[0];
+    expect(m.content).toBe("");
+    expect(m.type).toBe("text");
+    expect(m.sender).toMatchObject({ id: "", username: "bob", displayName: "bob", avatarColor: "#999" });
+    expect(m.reactions).toEqual({ "❤️": ["u"] });
+    expect(m.replyTo).toEqual({ id: "", name: "", text: "t", type: "text" });
+    expect(m.forwardedFrom).toBeNull();
+    expect(m.poll).toEqual({ question: "", options: ["a"], votes: { "1": ["u"] } });
+    expect(m.duration).toBeNull();
+  });
+
+  it("a wallet entry with a non-string type reads as 'unknown'", () => {
+    let out: WalletTransaction[] = [];
+    subscribeTransactions("me", (t) => (out = t));
+    emitDocs([{ id: "t1", data: { amount: "5", type: { x: 1 }, note: 3, counterpartUsername: 9 } }]);
+    expect(out[0]).toMatchObject({ amount: 0, type: "unknown", note: null, counterparty: { username: "100gram" } });
+  });
+});
+
+describe("#14 setChatPublic", () => {
+  const chat = { id: "grp_1", inviteCode: "old" } as ChatSummary;
+  it("going public drops the invite code", async () => {
+    fs.updateDoc.mockResolvedValue(undefined);
+    await setChatPublic(chat, true);
+    expect(fs.updateDoc).toHaveBeenCalledWith(expect.anything(), { isPublic: true, inviteCode: null });
+  });
+  it("going private always issues a fresh code", async () => {
+    fs.updateDoc.mockResolvedValue(undefined);
+    vi.stubGlobal("crypto", { randomUUID: () => "11111111-2222-3333-4444-555555555555" });
+    await setChatPublic(chat, false);
+    expect(fs.updateDoc).toHaveBeenCalledWith(expect.anything(), { isPublic: false, inviteCode: "11111111222233334444555555555555" });
+  });
+});
+
+describe("#3 last seen / profile privacy", () => {
+  it("touchLastSeen does nothing while last-seen is hidden", async () => {
+    await touchLastSeen("me", true);
+    expect(fs.updateDoc).not.toHaveBeenCalled();
+    fs.updateDoc.mockResolvedValue(undefined);
+    await touchLastSeen("me");
+    expect(fs.updateDoc).toHaveBeenCalledTimes(1);
+  });
+  it("hiding last-seen deletes the public timestamp in the same write", async () => {
+    const batches = fakeBatches();
+    await updateProfile("me", { hideLastSeen: true });
+    expect(batches[0].update[0][1]).toEqual({ hideLastSeen: true, lastSeenAt: "DELETE_FIELD" });
+  });
+  it("hiding the birth date keeps it only in the private profile", async () => {
+    const batches = fakeBatches();
+    fs.getDoc.mockImplementation(async (ref: { doc: unknown[] }) => ({
+      exists: () => true,
+      data: () => (ref.doc.length > 3 ? { birthDate: "2000-01-31" } : { displayName: "Me" }),
+    }));
+    await updateProfile("me", { hideBirthDate: true });
+    expect(batches[0].update[0][1]).toEqual({ hideBirthDate: true, birthDate: "DELETE_FIELD" });
+    expect(batches[0].set[0][1]).toEqual({ birthDate: "2000-01-31" });
+  });
+  it("a new birth date is mirrored publicly only while shown", async () => {
+    const batches = fakeBatches();
+    fs.getDoc.mockResolvedValue({ exists: () => true, data: () => ({ hideBirthDate: false }) });
+    await updateProfile("me", { displayName: "Me", birthDate: "1999-12-31" });
+    expect(batches[0].update[0][1]).toEqual({ displayName: "Me", birthDate: "1999-12-31" });
+    expect(batches[0].set[0][1]).toEqual({ birthDate: "1999-12-31" });
+  });
+});
+
+describe("#3 migration of legacy private fields", () => {
+  afterEach(() => {
+    (auth as { currentUser?: unknown }).currentUser = undefined;
+  });
+  it("copies legacy fields into the private doc and deletes them publicly, once per session", async () => {
+    (auth as { currentUser?: unknown }).currentUser = { uid: "mig1" };
+    const batches = fakeBatches();
+    fs.getDoc.mockImplementation(async (ref: { doc: unknown[] }) =>
+      ref.doc.length > 3
+        ? { exists: () => false, data: () => undefined }
+        : { exists: () => true, data: () => ({ displayName: "Me", phone: "380111", pinnedChats: ["c"], hideLastSeen: true, lastSeenAt: 1 }) }
+    );
+    await ensurePrivateProfileMigrated("mig1");
+    expect(batches).toHaveLength(1);
+    expect(batches[0].set[0][1]).toEqual({ phone: "380111", pinnedChats: ["c"] });
+    expect(batches[0].set[0][2]).toEqual({ merge: true });
+    expect(batches[0].update[0][1]).toEqual({ phone: "DELETE_FIELD", pinnedChats: "DELETE_FIELD", lastSeenAt: "DELETE_FIELD" });
+    expect(batches[0].committed).toBe(true);
+    await ensurePrivateProfileMigrated("mig1");
+    expect(fs.getDoc).toHaveBeenCalledTimes(2);
+  });
+  it("never touches another user's documents", async () => {
+    (auth as { currentUser?: unknown }).currentUser = { uid: "me2" };
+    await ensurePrivateProfileMigrated("someone-else");
+    expect(fs.getDoc).not.toHaveBeenCalled();
+  });
+  it("chat-list prefs go to the private profile, not the public doc", async () => {
+    fs.setDoc.mockResolvedValue(undefined);
+    await setChatPinned("me", "c1", true);
+    expect(fs.updateDoc).not.toHaveBeenCalled();
+    const [ref, , opts] = fs.setDoc.mock.calls[0];
+    expect((ref as { doc: unknown[] }).doc.slice(1)).toEqual(["users", "me", "private", "profile"]);
+    expect(opts).toEqual({ merge: true });
   });
 });

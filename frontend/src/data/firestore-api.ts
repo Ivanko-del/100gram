@@ -23,7 +23,6 @@ import {
   getDoc,
   getCountFromServer,
   getDocs,
-  increment,
   limit,
   onSnapshot,
   orderBy,
@@ -43,6 +42,8 @@ import { OFFLINE_MESSAGE, isOfflineError, isOnline } from "../utils/offline";
 import { ChatFolder, ChatMessage, ChatSummary, MessageType, PremiumPlan, PremiumTier, PublicUser, SiteRole, Report, User, UserBadge, WalletTransaction } from "../types";
 import { lastMessagePreview } from "../utils/messagePreview";
 import { chunk } from "../utils/selection";
+import { isRecord, num, str, strArr, strListMap, strMap, strOrNull } from "./sanitize";
+import { mergeOwnData, planMigration, publicBirthDate } from "./private-profile";
 import { ReportReason, clipReportText, getReportedIds, isReportReason, reportDocId, rememberReported } from "../utils/reports";
 
 export class DataError extends Error {}
@@ -128,13 +129,15 @@ export async function finishRegistration(
       const userRef = doc(db, "users", uid);
       tx.set(usernameRef, { uid });
       tx.set(phoneRef, { uid });
+      // phone + birth date are private (owner-only doc); the public profile
+      // mirrors the birth date while it is not hidden (it isn't by default)
+      tx.set(privateProfileRef(uid), { phone, birthDate });
       tx.set(userRef, {
         uid,
         username,
         usernameLower,
         displayName,
         birthDate,
-        phone,
         bio: "Привіт! Я користуюсь 100 ГРАМ 🥃",
         avatarColor: randomColor(),
         isPremium: false,
@@ -207,6 +210,7 @@ export async function searchUserByPhone(phone: string, excludeUid: string): Prom
 export async function setMyPhone(uid: string, oldPhone: string | null, newPhone: string | null): Promise<void> {
   return onlineOnly(async () => {
     if (oldPhone === newPhone) return;
+    await ensurePrivateProfileMigrated(uid);
     await runTransaction(db, async (tx) => {
       if (newPhone) {
         const ref = doc(db, "phones", newPhone);
@@ -214,10 +218,13 @@ export async function setMyPhone(uid: string, oldPhone: string | null, newPhone:
         if (snap.exists() && (snap.data() as { uid: string }).uid !== uid) {
           throw new DataError("Цей номер телефону вже використовується");
         }
-        tx.set(ref, { uid });
+        // already reserved by this account (rules allow no update) - keep it
+        if (!snap.exists()) tx.set(ref, { uid });
       }
       if (oldPhone) tx.delete(doc(db, "phones", oldPhone));
-      tx.update(doc(db, "users", uid), { phone: newPhone });
+      // the number lives in the owner-only private profile (firestore.rules
+      // ties the phones/{digits} reservation to it)
+      tx.set(privateProfileRef(uid), { phone: newPhone }, { merge: true });
     });
   });
 }
@@ -260,12 +267,19 @@ export async function deleteAccount(currentPassword: string, uid: string, userna
   await reauthenticate(currentPassword);
   if (phone) await deleteDoc(doc(db, "phones", phone)).catch(() => {});
   await clearChatLock(uid).catch(() => {});
+  await deleteDoc(privateProfileRef(uid)).catch(() => {});
   await deleteDoc(doc(db, "usernames", usernameLower)).catch(() => {});
   await deleteDoc(doc(db, "users", uid)).catch(() => {});
   await deleteUser(auth.currentUser!);
 }
 
 /* ---------------- users ---------------- */
+
+/** users/{uid}/private/profile: phone, birth date, blocked users and the
+ * chat-list prefs - owner-only (see data/private-profile.ts). */
+function privateProfileRef(uid: string) {
+  return doc(db, "users", uid, "private", "profile");
+}
 
 /** Premium lapses when its end date passes - the stored flag is never reset. */
 function isPremiumActive(d: Record<string, unknown>): boolean {
@@ -274,55 +288,176 @@ function isPremiumActive(d: Record<string, unknown>): boolean {
   return until instanceof Timestamp ? until.toDate() > new Date() : true;
 }
 
-function mapUser(snap: { id: string; data: () => Record<string, unknown> }): User {
-  const d = snap.data();
+function mapBadge(v: unknown): UserBadge | null {
+  return isRecord(v) && typeof v.text === "string" && typeof v.color === "string" ? { text: v.text, color: v.color } : null;
+}
+
+function mapFolders(v: unknown): ChatFolder[] {
+  if (!Array.isArray(v)) return [];
+  return v
+    .filter(isRecord)
+    .filter((f) => typeof f.id === "string")
+    .map((f) => ({ id: f.id as string, name: str(f.name), chatIds: strArr(f.chatIds) }));
+}
+
+/** Maps a profile document. `own` = the signed-in user's merged public +
+ * private data; for anyone else only the public part is exposed, and hidden
+ * birth date / last-seen are dropped even if an old document still has them. */
+function mapUserData(id: string, d: Record<string, unknown>, own: boolean): User {
+  const premium = isPremiumActive(d);
+  const hideBirthDate = d.hideBirthDate === true;
+  const hideLastSeen = d.hideLastSeen === true;
   return {
-    id: snap.id,
-    username: d.username as string,
-    displayName: d.displayName as string,
-    bio: (d.bio as string) ?? "",
-    avatarColor: d.avatarColor as string,
-    avatarUrl: (d.avatarUrl as string) ?? null,
-    isPremium: isPremiumActive(d),
-    premiumTier: isPremiumActive(d) ? parseTier(d.premiumTier) : null,
+    id,
+    username: str(d.username),
+    displayName: str(d.displayName),
+    bio: str(d.bio),
+    avatarColor: str(d.avatarColor, "#999"),
+    avatarUrl: strOrNull(d.avatarUrl),
+    isPremium: premium,
+    premiumTier: premium ? parseTier(d.premiumTier) : null,
     premiumUntil: d.premiumUntil ? tsToIso(d.premiumUntil) : null,
     siteRole: d.siteRole === "moderator" ? "moderator" : null,
-    grams: (d.grams as number) ?? 0,
-    mutedGlobally: !!d.mutedGlobally,
-    birthDate: (d.birthDate as string) ?? null,
-    emojiStatus: (d.emojiStatus as string) ?? null,
-    statusText: (d.statusText as string) ?? null,
-    nameColor: (d.nameColor as string) ?? null,
-    profileBanner: (d.profileBanner as string) ?? null,
-    phone: (d.phone as string) ?? null,
-    hideBirthDate: !!d.hideBirthDate,
-    lastSeenAt: d.lastSeenAt instanceof Timestamp ? d.lastSeenAt.toDate().toISOString() : null,
-    hideLastSeen: !!d.hideLastSeen,
-    mutedChats: (d.mutedChats as string[]) ?? [],
-    blockedUids: (d.blockedUids as string[]) ?? [],
-    pinnedChats: (d.pinnedChats as string[]) ?? [],
-    archivedChats: (d.archivedChats as string[]) ?? [],
-    hiddenChats: (d.hiddenChats as Record<string, string>) ?? {},
-    chatFolders: (d.chatFolders as ChatFolder[]) ?? [],
-    badge: (d.badge as UserBadge) ?? null,
-    showAdminBadge: !!d.showAdminBadge,
+    grams: num(d.grams),
+    mutedGlobally: d.mutedGlobally === true,
+    birthDate: own || !hideBirthDate ? strOrNull(d.birthDate) : null,
+    emojiStatus: strOrNull(d.emojiStatus),
+    statusText: strOrNull(d.statusText),
+    nameColor: strOrNull(d.nameColor),
+    profileBanner: strOrNull(d.profileBanner),
+    phone: own ? strOrNull(d.phone) : null,
+    hideBirthDate,
+    lastSeenAt: !hideLastSeen && d.lastSeenAt instanceof Timestamp ? d.lastSeenAt.toDate().toISOString() : null,
+    hideLastSeen,
+    mutedChats: own ? strArr(d.mutedChats) : [],
+    blockedUids: own ? strArr(d.blockedUids) : [],
+    pinnedChats: own ? strArr(d.pinnedChats) : [],
+    archivedChats: own ? strArr(d.archivedChats) : [],
+    hiddenChats: own ? strMap(d.hiddenChats) : {},
+    chatFolders: own ? mapFolders(d.chatFolders) : [],
+    badge: mapBadge(d.badge),
+    showAdminBadge: d.showAdminBadge === true,
   };
 }
 
+/** Someone's public profile. */
+function mapUser(snap: { id: string; data: () => Record<string, unknown> | undefined }): User {
+  return mapUserData(snap.id, snap.data() ?? {}, false);
+}
+
+function isMe(uid: string): boolean {
+  return auth.currentUser?.uid === uid;
+}
+
+/* --- migration of legacy private fields out of the public profile --- */
+
+const migrated = new Map<string, Promise<void>>();
+
+/** Moves the signed-in user's legacy private fields (phone, prefs, blocked
+ * users, a hidden birth date / last-seen) out of the world-readable profile
+ * into users/{uid}/private/profile, in one atomic batch: copy what the
+ * private doc lacks, delete the public copies. Idempotent, and safe to
+ * interrupt - until it lands, reads merge in the legacy values. Runs once per
+ * session (again after a failure). The batch is only queued here, not awaited
+ * to the server, so it also works offline. */
+export function ensurePrivateProfileMigrated(uid: string): Promise<void> {
+  if (!isMe(uid)) return Promise.resolve();
+  const running = migrated.get(uid);
+  if (running) return running;
+  const p = (async () => {
+    const pubRef = doc(db, "users", uid);
+    const [pubSnap, privSnap] = await Promise.all([getDoc(pubRef), getDoc(privateProfileRef(uid))]);
+    if (!pubSnap.exists()) return;
+    const plan = planMigration(pubSnap.data(), privSnap.exists() ? privSnap.data() : {});
+    if (!plan) return;
+    const batch = writeBatch(db);
+    batch.set(privateProfileRef(uid), plan.copy, { merge: true });
+    if (plan.remove.length) {
+      batch.update(pubRef, Object.fromEntries(plan.remove.map((k) => [k, deleteField()])));
+    }
+    // queued locally at once; a rejection (rules, network) allows a retry
+    batch.commit().catch(() => migrated.delete(uid));
+  })().catch(() => {
+    migrated.delete(uid);
+  });
+  migrated.set(uid, p);
+  return p;
+}
+
+/** The signed-in user's own profile, live: public doc + private doc merged
+ * (legacy public values fill in whatever the private doc doesn't have yet). */
 export function subscribeUser(uid: string, cb: (user: User | null) => void) {
-  return onSnapshot(
+  let pub: Record<string, unknown> | null | undefined;
+  let priv: Record<string, unknown> | undefined;
+  const emit = () => {
+    if (pub === null) return cb(null);
+    if (pub === undefined || priv === undefined) return;
+    cb(mapUserData(uid, mergeOwnData(pub, priv), true));
+  };
+  const unsubPub = onSnapshot(
     doc(db, "users", uid),
-    (snap) => cb(snap.exists() ? mapUser(snap) : null),
+    (snap) => {
+      pub = snap.exists() ? snap.data() : null;
+      emit();
+    },
     // a denied/failed listener must not leave the app on its loading screen
-    () => cb(null)
+    () => {
+      pub = null;
+      emit();
+    }
   );
+  const unsubPriv = onSnapshot(
+    privateProfileRef(uid),
+    (snap) => {
+      priv = snap.exists() ? snap.data() : {};
+      emit();
+    },
+    () => {
+      priv = {};
+      emit();
+    }
+  );
+  return () => {
+    unsubPub();
+    unsubPriv();
+  };
 }
 
 export async function updateProfile(
   uid: string,
   patch: { displayName?: string; bio?: string; avatarColor?: string; avatarUrl?: string | null; showAdminBadge?: boolean; birthDate?: string | null; hideBirthDate?: boolean; hideLastSeen?: boolean; emojiStatus?: string | null; statusText?: string | null; nameColor?: string | null; profileBanner?: string | null }
 ) {
-  await updateDoc(doc(db, "users", uid), patch);
+  const { birthDate, hideBirthDate, hideLastSeen, ...rest } = patch;
+  const pubPatch: Record<string, unknown> = { ...rest };
+  const batch = writeBatch(db);
+  if (hideLastSeen !== undefined) {
+    pubPatch.hideLastSeen = hideLastSeen;
+    // a hidden "last seen" is not kept anywhere others can read it
+    if (hideLastSeen) pubPatch.lastSeenAt = deleteField();
+  }
+  if (birthDate !== undefined || hideBirthDate !== undefined) {
+    await ensurePrivateProfileMigrated(uid);
+    let current: { birthDate: string | null; hidden: boolean } = { birthDate: null, hidden: false };
+    if (birthDate === undefined || hideBirthDate === undefined) {
+      const [pubSnap, privSnap] = await Promise.all([getDoc(doc(db, "users", uid)), getDoc(privateProfileRef(uid))]);
+      const merged = mapUserData(uid, mergeOwnData(pubSnap.data() ?? {}, privSnap.data() ?? {}), true);
+      current = { birthDate: merged.birthDate ?? null, hidden: !!merged.hideBirthDate };
+    }
+    const nextBirth = birthDate !== undefined ? birthDate : current.birthDate;
+    const nextHidden = hideBirthDate !== undefined ? hideBirthDate : current.hidden;
+    if (hideBirthDate !== undefined) pubPatch.hideBirthDate = hideBirthDate;
+    // the private doc always has the date; the public one only while shown
+    pubPatch.birthDate = publicBirthDate(nextBirth, nextHidden) ?? deleteField();
+    batch.set(privateProfileRef(uid), { birthDate: nextBirth }, { merge: true });
+  }
+  batch.update(doc(db, "users", uid), pubPatch);
+  await batch.commit();
+}
+
+/** Writes owner-only prefs (merged into users/{uid}/private/profile). */
+async function updatePrivateProfile(uid: string, data: Record<string, unknown>): Promise<void> {
+  await ensurePrivateProfileMigrated(uid);
+  await setDoc(privateProfileRef(uid), data, { merge: true });
 }
 
 /** Site-admin only: grants or clears a custom badge on someone else's
@@ -371,7 +506,11 @@ export async function setSiteRole(uid: string, role: SiteRole | null): Promise<v
  * document, but the UI must not show those for anyone but yourself. */
 export async function getUserProfile(uid: string): Promise<User | null> {
   const snap = await getDoc(doc(db, "users", uid));
-  return snap.exists() ? mapUser(snap) : null;
+  if (!snap.exists()) return null;
+  if (!isMe(uid)) return mapUser(snap);
+  // your own profile: include the private part (e.g. a hidden birth date)
+  const priv = await getDoc(privateProfileRef(uid)).catch(() => null);
+  return mapUserData(uid, mergeOwnData(snap.data(), priv?.exists() ? priv.data() : {}), true);
 }
 
 export async function searchUsers(queryText: string, excludeUid: string): Promise<PublicUser[]> {
@@ -415,28 +554,49 @@ function toMemberProfile(u: { username: string; displayName: string; avatarColor
   return { username: u.username, displayName: u.displayName, avatarColor: u.avatarColor, avatarUrl: u.avatarUrl ?? null };
 }
 
+/** memberProfiles entries, keeping only well-formed ones. */
+function mapMemberProfiles(v: unknown): Record<string, MemberProfile> {
+  if (!isRecord(v)) return {};
+  const out: Record<string, MemberProfile> = {};
+  for (const [uid, p] of Object.entries(v)) {
+    if (!isRecord(p)) continue;
+    out[uid] = {
+      username: str(p.username, uid),
+      displayName: str(p.displayName, str(p.username, uid)),
+      avatarColor: str(p.avatarColor, "#999"),
+      avatarUrl: strOrNull(p.avatarUrl),
+    };
+  }
+  return out;
+}
+
+function mapTimeMap(v: unknown): Record<string, string> {
+  if (!isRecord(v)) return {};
+  return Object.fromEntries(Object.entries(v).map(([uid, ts]) => [uid, tsToIso(ts)]));
+}
+
 function mapChat(snap: { id: string; data: () => Record<string, unknown> }, myUid: string): ChatSummary {
   const d = snap.data();
-  const memberUids = (d.memberUids as string[]) ?? [];
-  const profiles = (d.memberProfiles as Record<string, MemberProfile>) ?? {};
-  const isGroup = !!d.isGroup;
-  const isChannel = !!d.isChannel;
+  const memberUids = strArr(d.memberUids);
+  const profiles = mapMemberProfiles(d.memberProfiles);
+  const isGroup = d.isGroup === true;
+  const isChannel = d.isChannel === true;
   const otherUid = memberUids.find((u) => u !== myUid);
   const isSaved = !isGroup && snap.id === savedChatId(myUid);
   const name = isSaved
     ? "Збережене"
     : isGroup
-    ? (d.name as string) ?? (isChannel ? "Канал" : "Група")
+    ? str(d.name) || (isChannel ? "Канал" : "Група")
     : otherUid
       ? profiles[otherUid]?.displayName ?? "Чат"
       : "Чат";
   const avatarColor = isSaved ? "#8b6cf0" : isGroup ? (isChannel ? "#3d8fdb" : "#8774e1") : otherUid ? profiles[otherUid]?.avatarColor ?? "#999" : "#999";
-  const avatarUrl = isGroup ? (d.avatarUrl as string) ?? null : otherUid ? profiles[otherUid]?.avatarUrl ?? null : null;
-  const rawLastMessage = d.lastMessage as { content: string; senderUid: string; createdAt: unknown } | undefined;
-  const lastMessage = rawLastMessage
+  const avatarUrl = isGroup ? strOrNull(d.avatarUrl) : otherUid ? profiles[otherUid]?.avatarUrl ?? null : null;
+  const rawLastMessage = d.lastMessage;
+  const lastMessage = isRecord(rawLastMessage)
     ? {
-        content: rawLastMessage.content,
-        senderId: rawLastMessage.senderUid,
+        content: str(rawLastMessage.content),
+        senderId: str(rawLastMessage.senderUid),
         createdAt: tsToIso(rawLastMessage.createdAt),
       }
     : null;
@@ -445,7 +605,7 @@ function mapChat(snap: { id: string; data: () => Record<string, unknown> }, myUi
     isGroup,
     isChannel,
     isSaved,
-    description: (d.description as string) ?? null,
+    description: strOrNull(d.description),
     name,
     avatarColor,
     avatarUrl,
@@ -458,19 +618,15 @@ function mapChat(snap: { id: string; data: () => Record<string, unknown> }, myUi
       bio: "",
       isPremium: false,
     })),
-    adminUids: (d.adminUids as string[]) ?? [],
-    mutedUids: (d.mutedUids as string[]) ?? [],
+    adminUids: strArr(d.adminUids),
+    mutedUids: strArr(d.mutedUids),
     lastMessage,
-    readBy: Object.fromEntries(
-      Object.entries((d.readBy as Record<string, unknown>) ?? {}).map(([uid, ts]) => [uid, tsToIso(ts)])
-    ),
-    deliveredTo: Object.fromEntries(
-      Object.entries((d.deliveredTo as Record<string, unknown>) ?? {}).map(([uid, ts]) => [uid, tsToIso(ts)])
-    ),
+    readBy: mapTimeMap(d.readBy),
+    deliveredTo: mapTimeMap(d.deliveredTo),
     updatedAt: d.updatedAt ? tsToIso(d.updatedAt) : tsToIso(d.createdAt),
-    pinnedMessageId: (d.pinnedMessageId as string) ?? null,
-    isPublic: !!d.isPublic,
-    inviteCode: (d.inviteCode as string) ?? null,
+    pinnedMessageId: strOrNull(d.pinnedMessageId),
+    isPublic: d.isPublic === true,
+    inviteCode: strOrNull(d.inviteCode),
   };
 }
 
@@ -503,7 +659,7 @@ export async function ensureSavedChat(me: User): Promise<string> {
 }
 
 export async function setChatPinned(uid: string, chatId: string, pinned: boolean): Promise<void> {
-  await updateDoc(doc(db, "users", uid), { pinnedChats: pinned ? arrayUnion(chatId) : arrayRemove(chatId) });
+  await updatePrivateProfile(uid, { pinnedChats: pinned ? arrayUnion(chatId) : arrayRemove(chatId) });
 }
 
 /** Personal "do not disturb" for one chat (no sound), unlike the admin mute. */
@@ -527,22 +683,25 @@ export async function countMessagesSince(chatId: string, sinceIso: string): Prom
 }
 
 export async function setChatMutedForMe(uid: string, chatId: string, muted: boolean): Promise<void> {
-  await updateDoc(doc(db, "users", uid), { mutedChats: muted ? arrayUnion(chatId) : arrayRemove(chatId) });
+  await updatePrivateProfile(uid, { mutedChats: muted ? arrayUnion(chatId) : arrayRemove(chatId) });
 }
 
 /** Soft block: the person's chat disappears from the list and stops making
  * sounds. (Rules can't stop them from writing - it only mutes them for you.) */
 export async function setUserBlocked(uid: string, otherUid: string, blocked: boolean): Promise<void> {
-  await updateDoc(doc(db, "users", uid), { blockedUids: blocked ? arrayUnion(otherUid) : arrayRemove(otherUid) });
+  await updatePrivateProfile(uid, { blockedUids: blocked ? arrayUnion(otherUid) : arrayRemove(otherUid) });
 }
 
 /** Saves the user's chat-list folders (the whole list at once, it is small). */
 export async function setChatFolders(uid: string, folders: ChatFolder[]): Promise<void> {
-  await updateDoc(doc(db, "users", uid), { chatFolders: folders });
+  await updatePrivateProfile(uid, { chatFolders: folders });
 }
 
-/** Presence heartbeat - the timestamp other people's "last seen" is built from. */
-export async function touchLastSeen(uid: string): Promise<void> {
+/** Presence heartbeat - the timestamp other people's "last seen" is built
+ * from. Skipped while the user hides their last-seen time (firestore.rules
+ * refuse the write then anyway). */
+export async function touchLastSeen(uid: string, hidden = false): Promise<void> {
+  if (hidden) return;
   await updateDoc(doc(db, "users", uid), { lastSeenAt: serverTimestamp() }).catch(() => {});
 }
 
@@ -551,7 +710,7 @@ export async function requestPasswordReset(email: string): Promise<void> {
 }
 
 export async function setChatArchived(uid: string, chatId: string, archived: boolean): Promise<void> {
-  await updateDoc(doc(db, "users", uid), {
+  await updatePrivateProfile(uid, {
     archivedChats: archived ? arrayUnion(chatId) : arrayRemove(chatId),
     // archiving an already-pinned chat unpins it, like Telegram
     ...(archived ? { pinnedChats: arrayRemove(chatId) } : {}),
@@ -561,8 +720,9 @@ export async function setChatArchived(uid: string, chatId: string, archived: boo
 /** "Delete" a chat for this user only: it disappears from their list until
  * a newer message arrives. The other members' copy is untouched. */
 export async function hideChatForMe(uid: string, chatId: string): Promise<void> {
-  await updateDoc(doc(db, "users", uid), {
-    [`hiddenChats.${chatId}`]: new Date().toISOString(),
+  // setDoc(merge) merges nested maps, so this adds one hiddenChats entry
+  await updatePrivateProfile(uid, {
+    hiddenChats: { [chatId]: new Date().toISOString() },
     pinnedChats: arrayRemove(chatId),
     archivedChats: arrayRemove(chatId),
   });
@@ -716,11 +876,13 @@ export async function joinChat(me: User, chatId: string, inviteCode?: string | n
 }
 
 /** Admin-only: makes a group/channel public (searchable, anyone can join) or
- * private (link only). Going private makes sure there is an invite code. */
+ * private (link only). A public chat is readable by everyone, so it keeps no
+ * invite code; going private always issues a fresh one - links shared before
+ * (or read while it was public) never work again. */
 export async function setChatPublic(chat: ChatSummary, isPublic: boolean): Promise<void> {
   await updateDoc(doc(db, "chats", chat.id), {
     isPublic,
-    ...(!isPublic && !chat.inviteCode ? { inviteCode: newInviteCode() } : {}),
+    inviteCode: isPublic ? null : newInviteCode(),
   });
 }
 
@@ -811,30 +973,43 @@ export async function pinMessage(chatId: string, messageId: string | null): Prom
 
 /* ---------------- messages ---------------- */
 
+function mapReplyTo(v: unknown): ChatMessage["replyTo"] {
+  if (!isRecord(v)) return null;
+  return { id: str(v.id), name: str(v.name), text: str(v.text), type: mapMessageType(v.type) };
+}
+
+function mapMessageType(v: unknown): MessageType {
+  return v === "image" || v === "poll" || v === "voice" ? v : "text";
+}
+
+function mapPoll(v: unknown): ChatMessage["poll"] {
+  if (!isRecord(v)) return null;
+  return { question: str(v.question), options: strArr(v.options), votes: strListMap(v.votes) };
+}
+
 function mapMessage(snap: { id: string; data: () => Record<string, unknown> }, chatId: string, pending = false): ChatMessage {
   const d = snap.data();
-  const rawPoll = d.poll as { question: string; options: string[]; votes?: Record<string, string[]> } | undefined;
   return {
     id: snap.id,
     chatId,
-    content: d.content as string,
-    type: d.type === "image" || d.type === "poll" || d.type === "voice" ? d.type : "text",
+    content: str(d.content),
+    type: mapMessageType(d.type),
     createdAt: tsToIso(d.createdAt),
     pending,
     sender: {
-      id: d.senderUid as string,
-      username: (d.senderUsername as string) ?? "",
-      displayName: d.senderDisplayName as string,
-      avatarColor: d.senderAvatarColor as string,
-      emojiStatus: (d.senderEmojiStatus as string) ?? null,
-      nameColor: (d.senderNameColor as string) ?? null,
+      id: str(d.senderUid),
+      username: str(d.senderUsername),
+      displayName: str(d.senderDisplayName, str(d.senderUsername)),
+      avatarColor: str(d.senderAvatarColor, "#999"),
+      emojiStatus: strOrNull(d.senderEmojiStatus),
+      nameColor: strOrNull(d.senderNameColor),
     },
-    reactions: (d.reactions as Record<string, string[]>) ?? {},
+    reactions: strListMap(d.reactions),
     editedAt: d.editedAt instanceof Timestamp ? d.editedAt.toDate().toISOString() : null,
-    replyTo: (d.replyTo as ChatMessage["replyTo"]) ?? null,
-    forwardedFrom: (d.forwardedFrom as string) ?? null,
-    poll: rawPoll ? { question: rawPoll.question, options: rawPoll.options, votes: rawPoll.votes ?? {} } : null,
-    duration: typeof d.duration === "number" ? d.duration : null,
+    replyTo: mapReplyTo(d.replyTo),
+    forwardedFrom: strOrNull(d.forwardedFrom),
+    poll: mapPoll(d.poll),
+    duration: typeof d.duration === "number" && Number.isFinite(d.duration) ? d.duration : null,
   };
 }
 
@@ -989,8 +1164,11 @@ export async function deleteMessage(
   await repairPreview(chatId, newLast);
 }
 
-/** The message the chat-list preview should be rebuilt from after a delete. */
+/** The message the chat-list preview should be rebuilt from after a delete.
+ * `id` lets firestore.rules check a preview that names another author; when
+ * it is missing the newest message is looked up instead. */
 export interface PreviewSource {
+  id?: string;
   type: MessageType;
   content: string;
   senderId: string;
@@ -1013,19 +1191,45 @@ export async function deleteMessages(chatId: string, messageIds: string[], newLa
   await repairPreview(chatId, newLast);
 }
 
+/** The newest remaining message of a chat as a preview source (best effort). */
+async function newestMessage(chatId: string): Promise<(PreviewSource & { id: string; ts: Timestamp }) | null> {
+  const snap = await getDocs(query(collection(db, "chats", chatId, "messages"), orderBy("createdAt", "desc"), limit(1)));
+  const d = snap.docs[0];
+  if (!d) return null;
+  const data = d.data();
+  if (!(data.createdAt instanceof Timestamp)) return null;
+  return { id: d.id, type: mapMessageType(data.type), content: str(data.content), senderId: str(data.senderUid), createdAt: data.createdAt.toDate().toISOString(), ts: data.createdAt };
+}
+
 async function repairPreview(chatId: string, newLast: PreviewSource | null | undefined): Promise<void> {
   if (newLast === undefined) return;
   // Best effort and separate from the delete: a moderator who is not a member
   // of the chat may delete but not touch the chat document.
-  await updateDoc(doc(db, "chats", chatId), {
-    lastMessage: newLast
-      ? {
-          content: lastMessagePreview(newLast.type, newLast.content),
-          senderUid: newLast.senderId,
-          createdAt: Timestamp.fromDate(new Date(newLast.createdAt)),
+  try {
+    let lastMessage: Record<string, unknown> | null = null;
+    if (newLast) {
+      let src: PreviewSource = newLast;
+      let createdAt = Timestamp.fromDate(new Date(newLast.createdAt));
+      // a preview naming someone else must carry that message's id (rules)
+      if (!newLast.id && newLast.senderId !== auth.currentUser?.uid) {
+        const newest = await newestMessage(chatId).catch(() => null);
+        if (newest) {
+          src = newest;
+          createdAt = newest.ts;
         }
-      : null,
-  }).catch(() => {});
+      }
+      lastMessage = {
+        // the id is only needed (and only sent) for someone else's message
+        ...(src.id && src.senderId !== auth.currentUser?.uid ? { id: src.id } : {}),
+        content: lastMessagePreview(src.type, src.content),
+        senderUid: src.senderId,
+        createdAt,
+      };
+    }
+    await updateDoc(doc(db, "chats", chatId), { lastMessage });
+  } catch {
+    /* best effort */
+  }
 }
 
 /* ---------------- typing indicator ---------------- */
@@ -1063,9 +1267,9 @@ export function subscribeTyping(chatId: string, myUid: string, cb: (usernames: s
     (snap) => {
       entries = snap.docs
         .filter((d) => d.id !== myUid)
-        .map((d) => d.data() as { username: string; updatedAt: Timestamp | null })
-        .filter((t) => t.updatedAt)
-        .map((t) => ({ username: t.username, at: t.updatedAt!.toDate().getTime() }));
+        .map((d) => d.data())
+        .filter((t) => t.updatedAt instanceof Timestamp && typeof t.username === "string")
+        .map((t) => ({ username: t.username as string, at: (t.updatedAt as Timestamp).toDate().getTime() }));
       emit();
     },
     () => {
@@ -1083,15 +1287,16 @@ export function subscribeTyping(chatId: string, myUid: string, cb: (usernames: s
 
 function mapTx(snap: { id: string; data: () => Record<string, unknown> }): WalletTransaction {
   const d = snap.data();
-  const amount = d.amount as number;
+  const amount = num(d.amount);
+  const counterpartUsername = strOrNull(d.counterpartUsername);
   return {
     id: snap.id,
     amount,
-    type: d.type as string,
-    note: (d.note as string) ?? null,
+    type: typeof d.type === "string" ? d.type : "unknown",
+    note: strOrNull(d.note),
     createdAt: tsToIso(d.createdAt),
     direction: amount >= 0 ? "in" : "out",
-    counterparty: { username: (d.counterpartUsername as string) ?? "100gram", displayName: (d.counterpartUsername as string) ?? "100 ГРАМ" },
+    counterparty: { username: counterpartUsername ?? "100gram", displayName: counterpartUsername ?? "100 ГРАМ" },
   };
 }
 
@@ -1229,13 +1434,13 @@ function mapReport(snap: { id: string; data: () => Record<string, unknown> }): R
   const d = snap.data();
   return {
     id: snap.id,
-    reporterUid: d.reporterUid as string,
-    targetUid: d.targetUid as string,
-    chatId: (d.chatId as string) ?? null,
-    messageId: (d.messageId as string) ?? null,
-    messageText: (d.messageText as string) ?? null,
+    reporterUid: str(d.reporterUid),
+    targetUid: str(d.targetUid),
+    chatId: strOrNull(d.chatId),
+    messageId: strOrNull(d.messageId),
+    messageText: strOrNull(d.messageText),
     reason: isReportReason(d.reason) ? d.reason : "other",
-    comment: (d.comment as string) ?? null,
+    comment: strOrNull(d.comment),
     createdAt: tsToIso(d.createdAt),
     status: d.status === "closed" ? "closed" : "open",
   };

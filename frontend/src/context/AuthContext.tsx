@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, ReactNode } from "react";
 import type { User as FirebaseAuthUser } from "firebase/auth";
-import { DataError, loginUser, logoutUser, subscribeUser, touchLastSeen, watchAuth } from "../data/firestore-api";
+import { DataError, ensurePrivateProfileMigrated, loginUser, logoutUser, subscribeUser, touchLastSeen, watchAuth } from "../data/firestore-api";
 import { User } from "../types";
 import { enforceFreeTier } from "../utils/prefs";
 
@@ -51,9 +51,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return unsub;
   }, []);
 
-  // "Last seen": ping while the app is open and visible
+  // Move this account's legacy private fields (phone, chat prefs, ...) out of
+  // its world-readable profile doc - once per session, idempotent.
   useEffect(() => {
-    if (!uid) return;
+    if (uid) ensurePrivateProfileMigrated(uid).catch(() => {});
+  }, [uid]);
+
+  // "Last seen": ping while the app is open and visible - not before the
+  // profile is loaded, and never while the user hides their last-seen time.
+  const profileLoaded = !!user;
+  const hideLastSeen = !!user?.hideLastSeen;
+  useEffect(() => {
+    if (!uid || !profileLoaded || hideLastSeen) return;
     const ping = () => {
       if (document.visibilityState === "visible") touchLastSeen(uid);
     };
@@ -64,7 +73,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", ping);
     };
-  }, [uid]);
+  }, [uid, profileLoaded, hideLastSeen]);
 
   useEffect(() => {
     if (!uid) return;

@@ -1,5 +1,11 @@
 rules_version = '2';
 
+// 100 ГРАМ - Firestore Security Rules. This file is the only authorization
+// layer (Spark plan: no Cloud Functions), so every client write is checked
+// here against exactly what frontend/src/data/firestore-api.ts writes.
+// Tests: frontend/rules-tests (npm run test:rules). Publish manually in
+// Firebase Console -> Firestore Database -> Rules.
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -9,13 +15,17 @@ service cloud.firestore {
     function isOwner(uid) {
       return isSignedIn() && request.auth.uid == uid;
     }
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
     // The one hardcoded site admin. Checked against the requester's OWN
-    // (immutable) usernameLower, never a self-settable flag, so nobody can
-    // grant themselves this by writing a field from devtools.
+    // usernameLower, which is fixed at registration (it must equal the
+    // lower-cased username and the reserved usernames/{id}) and can never be
+    // changed afterwards - so nobody can grant themselves this.
     function isSiteAdmin() {
       return isSignedIn()
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.usernameLower == "theivankoo";
+        && exists(userPath(request.auth.uid))
+        && get(userPath(request.auth.uid)).data.usernameLower == "theivankoo";
     }
 
     // Moderators are appointed by the site admin through users/{uid}.siteRole
@@ -24,15 +34,39 @@ service cloud.firestore {
     // and close reports - nothing else.
     function isModerator() {
       return isSignedIn()
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('siteRole', null) == 'moderator';
+        && exists(userPath(request.auth.uid))
+        && get(userPath(request.auth.uid)).data.get('siteRole', null) == 'moderator';
+    }
+
+    // null, or a string of at most `max` chars.
+    function nullOrStr(v, max) {
+      return v == null || (v is string && v.size() <= max);
+    }
+
+    // A chat member's cached profile inside chats/{id}.memberProfiles.
+    // Avatars are base64 data URLs (client keeps them under ~250 KB).
+    function memberProfileOk(p) {
+      return p is map
+        && p.keys().hasOnly(['username', 'displayName', 'avatarColor', 'avatarUrl', 'joinCode'])
+        && p.username is string && p.username.size() <= 32
+        && p.displayName is string && p.displayName.size() <= 128
+        && p.avatarColor is string && p.avatarColor.size() <= 32
+        && nullOrStr(p.get('avatarUrl', null), 300000)
+        && nullOrStr(p.get('joinCode', null), 64);
     }
 
     // username -> uid reservation, used to enforce unique usernames and
-    // to look up a chat/transfer target by @username.
+    // to look up a chat/transfer target by @username. A reservation can only
+    // be made together with creating your own profile (registration), for
+    // exactly the profile's usernameLower - no squatting of other names.
     match /usernames/{username} {
       allow read: if isSignedIn();
-      allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid;
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid
+        && username.matches('[a-z0-9_]{3,24}')
+        && !exists(userPath(request.auth.uid))
+        && getAfter(userPath(request.auth.uid)).data.usernameLower == username;
       allow update: if false;
       // account deletion frees up the username for reuse
       allow delete: if isSignedIn() && resource.data.uid == request.auth.uid;
@@ -41,44 +75,116 @@ service cloud.firestore {
     // phone (digits) -> { uid }. Lets others find a person by their exact
     // number and keeps numbers unique (the number may or may not be
     // SMS-verified). Signed-in users only, and only single lookups - the
-    // collection cannot be listed.
+    // collection cannot be listed. A number can only be reserved together
+    // with storing it in your own private profile (same batch/transaction).
     match /phones/{phone} {
       allow get: if isSignedIn();
       allow list: if false;
-      allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid;
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid
+        && phone.matches('[0-9]{11,15}')
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/private/profile).data.get('phone', null) == phone;
       allow update: if false;
       allow delete: if isSignedIn() && resource.data.uid == request.auth.uid;
     }
 
     match /users/{uid} {
-      allow read: if isSignedIn();
-      // A profile may only claim a username it has actually reserved: the
-      // reservation (usernames/{usernameLower} -> this uid) is written in the
-      // same transaction, hence getAfter(). Without this check anyone could
-      // create their profile with usernameLower "theivankoo" and thereby pass
-      // isSiteAdmin().
-      allow create: if isOwner(uid)
-        && request.resource.data.usernameLower is string
-        && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.usernameLower)).data.uid == uid
-        && !('siteRole' in request.resource.data);
-      // Profile fields are self-editable. This does not stop a client from
-      // rewriting its own `grams`/`isPremium` directly - real money-grade
-      // integrity would need Cloud Functions to own those fields server-side.
-      // Fine for a play-currency demo; do not store anything sensitive here.
-      allow update: if (isOwner(uid)
-          && request.resource.data.username == resource.data.username
-          && request.resource.data.usernameLower == resource.data.usernameLower
-          // the moderator role can only be handed out by the site admin
-          && request.resource.data.get('siteRole', null) == resource.data.get('siteRole', null))
-        // A transfer credits the RECIPIENT's balance from the sender's own
-        // client call (Firestore runs both sides of the transaction under
-        // the sender's auth), so a non-owner must be able to raise someone
-        // else's `grams` - but only that field, and only upward.
-        || (isSignedIn()
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["grams"])
-          && request.resource.data.grams > resource.data.grams
-          // one transfer is capped at 1 000 000 on the client (transferGrams)
-          && request.resource.data.grams - resource.data.grams <= 1000000)
+      // Fields that used to live in this (world-readable) document and now
+      // live in users/{uid}/private/profile. They may only be REMOVED from
+      // here (the client migrates them on login), never written again.
+      function legacyPrivateKeys() {
+        return ['phone', 'mutedChats', 'blockedUids', 'pinnedChats', 'archivedChats', 'hiddenChats', 'chatFolders'];
+      }
+      // What the owner may write on their own public profile. Not here:
+      // uid/username/usernameLower/createdAt (fixed at registration) and the
+      // staff-managed badge/mutedGlobally/siteRole.
+      function ownerWritableKeys() {
+        return ['displayName', 'bio', 'avatarColor', 'avatarUrl', 'isPremium', 'premiumUntil', 'premiumTier',
+          'grams', 'birthDate', 'hideBirthDate', 'lastSeenAt', 'hideLastSeen', 'emojiStatus', 'statusText',
+          'nameColor', 'profileBanner', 'showAdminBadge'];
+      }
+      // Types/sizes of the public fields in `ch` (the keys being written).
+      // A hidden birth date / last-seen time is never stored publicly.
+      function publicFieldsOk(d, ch) {
+        return (!('displayName' in ch) || (d.displayName is string && d.displayName.size() >= 1 && d.displayName.size() <= 64))
+          && (!('bio' in ch) || (d.bio is string && d.bio.size() <= 600))
+          && (!('avatarColor' in ch) || (d.avatarColor is string && d.avatarColor.size() <= 32))
+          && (!('avatarUrl' in ch) || nullOrStr(d.avatarUrl, 300000))
+          && (!('emojiStatus' in ch) || nullOrStr(d.emojiStatus, 32))
+          && (!('statusText' in ch) || nullOrStr(d.statusText, 200))
+          && (!('nameColor' in ch) || nullOrStr(d.nameColor, 32))
+          && (!('profileBanner' in ch) || nullOrStr(d.profileBanner, 64))
+          && (!('premiumTier' in ch) || nullOrStr(d.premiumTier, 16))
+          && (!('premiumUntil' in ch) || d.premiumUntil == null || d.premiumUntil is timestamp)
+          && (!('isPremium' in ch) || d.isPremium is bool)
+          && (!('grams' in ch) || d.grams is number)
+          && (!('showAdminBadge' in ch) || d.showAdminBadge is bool)
+          && (!('hideBirthDate' in ch) || d.hideBirthDate is bool)
+          && (!('hideLastSeen' in ch) || d.hideLastSeen is bool)
+          && (!('birthDate' in ch) || d.birthDate == null
+            || (d.birthDate is string && d.birthDate.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}')))
+          && (!('lastSeenAt' in ch) || d.lastSeenAt == request.time)
+          && (!ch.hasAny(['birthDate', 'hideBirthDate'])
+            || d.get('hideBirthDate', false) != true || d.get('birthDate', null) == null)
+          && (!ch.hasAny(['lastSeenAt', 'hideLastSeen'])
+            || d.get('hideLastSeen', false) != true || !('lastSeenAt' in d));
+      }
+
+      // Profiles are public to signed-in users (name, avatar, bio, premium
+      // cosmetics, balance). Listing is only allowed in small pages - the
+      // username search asks for 20 - so the collection can't be dumped in
+      // one request.
+      allow get: if isSignedIn();
+      allow list: if isSignedIn() && request.query.limit <= 20;
+
+      // Registration (finishRegistration): a profile may only claim a
+      // username it reserves in the same transaction (getAfter), the stored
+      // username must be that name in another letter case, and staff fields
+      // can't be self-assigned.
+      function createOk() {
+        let d = request.resource.data;
+        return isOwner(uid)
+          && d.keys().hasOnly(['uid', 'username', 'usernameLower', 'displayName', 'bio', 'avatarColor', 'avatarUrl',
+            'isPremium', 'premiumUntil', 'grams', 'createdAt', 'birthDate'])
+          && d.keys().hasAll(['uid', 'username', 'usernameLower', 'displayName', 'avatarColor', 'createdAt'])
+          && d.uid == uid
+          && d.usernameLower is string && d.usernameLower.matches('[a-z0-9_]{3,24}')
+          && d.username is string && d.username.lower() == d.usernameLower
+          && getAfter(/databases/$(database)/documents/usernames/$(d.usernameLower)).data.uid == uid
+          && d.get('isPremium', false) == false
+          && d.get('premiumUntil', null) == null
+          && d.createdAt == request.time
+          && publicFieldsOk(d, d.keys().toSet());
+      }
+      allow create: if createOk();
+
+      // The owner edits their own profile (see ownerWritableKeys). This does
+      // not stop a client from rewriting its own `grams`/`isPremium` - that
+      // would need Cloud Functions; accepted for a play currency.
+      function ownerUpdateOk() {
+        let diff = request.resource.data.diff(resource.data);
+        let ch = diff.addedKeys().union(diff.changedKeys());
+        return isOwner(uid)
+          && diff.affectedKeys().hasOnly(ownerWritableKeys().concat(legacyPrivateKeys()))
+          && ch.hasOnly(ownerWritableKeys())
+          && publicFieldsOk(request.resource.data, ch);
+      }
+      // A transfer credits the RECIPIENT's balance from the sender's own
+      // client transaction, so a non-owner may raise someone else's `grams` -
+      // only that field, only upward, at most 1 000 000, and only while the
+      // sender's own balance drops by the same amount in the same transaction.
+      function creditOk() {
+        let me = request.auth.uid;
+        let delta = request.resource.data.grams - resource.data.grams;
+        return isSignedIn() && me != uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['grams'])
+          && request.resource.data.grams is number
+          && delta > 0 && delta <= 1000000
+          && getAfter(userPath(me)).data.grams == get(userPath(me)).data.grams - delta;
+      }
+      allow update: if ownerUpdateOk()
+        || creditOk()
         // Site admin: grant/clear a custom badge, mute someone site-wide,
         // grant/revoke a subscription or appoint/dismiss a moderator -
         // nothing else on someone else's account.
@@ -88,36 +194,41 @@ service cloud.firestore {
         // another moderator.
         || (isModerator()
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["mutedGlobally"])
+          && request.resource.data.mutedGlobally is bool
           && resource.data.usernameLower != "theivankoo"
           && resource.data.get('siteRole', null) != 'moderator');
-      allow delete: if isOwner(uid);
+      // A globally muted account can't delete (and then re-create) its
+      // profile to shed the mute.
+      allow delete: if isOwner(uid) && resource.data.get('mutedGlobally', false) != true;
 
-      // Private per-user data (chat lock: password hash + which chats are
-      // locked/hidden). Only the owner can read or write it.
+      // Private per-user data, owner-only: `profile` (phone, birth date,
+      // chat-list prefs, blocked users) and `chatlock` (chat lock password
+      // hash + locked/hidden chats).
       match /private/{docId} {
         allow read, write: if isOwner(uid);
       }
 
       match /transactions/{txId} {
         allow read: if isOwner(uid);
-        // A transfer/premium purchase needs to write into BOTH the sender's
-        // and the recipient's transaction history in one client call, so
-        // any signed-in user may create a doc here as long as they are
-        // named as its counterpart (i.e. they are the other side of it) -
-        // and then it can only be a plain incoming transfer with a positive
-        // amount, exactly the shape transferGrams() writes for the recipient.
+        // A transfer needs to write into BOTH the sender's and the
+        // recipient's history in one client transaction, so the sender may
+        // create the recipient's entry - only a plain incoming transfer that
+        // names the sender (uid and real username) as counterpart, and only
+        // while the recipient's balance rises by exactly that amount in the
+        // same transaction (exactly what transferGrams() writes).
         function incomingTransferOk() {
           let d = request.resource.data;
           return isSignedIn()
             && d.keys().hasOnly(['amount', 'type', 'note', 'counterpart', 'counterpartUsername', 'createdAt'])
-            && d.keys().hasAll(['amount', 'type', 'counterpart', 'createdAt'])
+            && d.keys().hasAll(['amount', 'type', 'counterpart', 'counterpartUsername', 'createdAt'])
             && d.counterpart == request.auth.uid
             && d.counterpart != uid
             && d.type == 'transfer'
             && d.amount is number && d.amount > 0 && d.amount <= 1000000
-            && (d.get('note', null) == null || (d.note is string && d.note.size() <= 500))
-            && (d.get('counterpartUsername', null) == null || (d.counterpartUsername is string && d.counterpartUsername.size() <= 100))
-            && d.createdAt == request.time;
+            && nullOrStr(d.get('note', null), 500)
+            && d.counterpartUsername == get(userPath(request.auth.uid)).data.username
+            && d.createdAt == request.time
+            && getAfter(userPath(uid)).data.grams == get(userPath(uid)).data.grams + d.amount;
         }
         allow create: if isOwner(uid) || incomingTransferOk();
         allow update, delete: if false;
@@ -129,6 +240,14 @@ service cloud.firestore {
     // an `update`, and is denied to everyone but the site admin. That is the
     // anti-spam: no Cloud Functions needed.
     match /reports/{reportId} {
+      // A message report must point at a real message of the reported user
+      // in a chat the reporter belongs to.
+      function reportedMessageOk(d) {
+        let msgPath = /databases/$(database)/documents/chats/$(d.chatId)/messages/$(d.messageId);
+        return exists(msgPath)
+          && get(msgPath).data.senderUid == d.targetUid
+          && request.auth.uid in get(/databases/$(database)/documents/chats/$(d.chatId)).data.memberUids;
+      }
       function reportOk() {
         let d = request.resource.data;
         return d.keys().hasOnly(['reporterUid', 'targetUid', 'chatId', 'messageId', 'messageText', 'reason', 'comment', 'createdAt', 'status'])
@@ -139,11 +258,12 @@ service cloud.firestore {
           && d.reason in ['spam', 'abuse', 'scam', 'illegal', 'other']
           && d.status == 'open'
           && d.createdAt == request.time
-          && (!('chatId' in d) || (d.chatId is string && d.chatId.size() <= 200))
+          && (!('chatId' in d) || (d.chatId is string && d.chatId.size() > 0 && d.chatId.size() <= 200))
           && (!('messageId' in d) || (d.messageId is string && d.messageId.size() > 0 && d.messageId.size() <= 200))
           && (!('messageText' in d) || (d.messageText is string && d.messageText.size() <= 500))
           && (!('comment' in d) || (d.comment is string && d.comment.size() <= 500))
-          && reportId == d.reporterUid + '_' + d.targetUid + '_' + d.get('messageId', 'user');
+          && reportId == d.reporterUid + '_' + d.targetUid + '_' + d.get('messageId', 'user')
+          && (!('messageId' in d) || ('chatId' in d && reportedMessageOk(d)));
       }
       allow create: if isSignedIn() && reportOk();
       allow read: if isSiteAdmin() || isModerator();
@@ -164,6 +284,11 @@ service cloud.firestore {
       function canPostIn() {
         return chatData().get('isChannel', false) != true || isChatAdmin();
       }
+      // Same, for rules on the chat document itself (no get() needed).
+      function canPostHere() {
+        return resource.data.get('isChannel', false) != true
+          || request.auth.uid in resource.data.get('adminUids', []);
+      }
 
       // `resource == null` covers the "does this chat already exist"
       // probe a client makes before creating a new direct chat: the doc
@@ -174,103 +299,205 @@ service cloud.firestore {
       allow read: if isSignedIn() && (resource == null
         || request.auth.uid in resource.data.memberUids
         || resource.data.isPublic == true);
-      allow create: if isSignedIn() && request.auth.uid in request.resource.data.memberUids
-        // whoever creates a channel must be listed as one of its admins
-        && (request.resource.data.isChannel != true || request.auth.uid in request.resource.data.adminUids);
-      // An "addition" update only ever grows memberUids (no one dropped),
-      // leaves adminUids untouched, and only writes memberUids/memberProfiles -
-      // i.e. it can only be someone inviting people in, never a kick/promote.
+
+      // Creating a chat. Ids are predictable for "Saved messages"
+      // (saved_<uid>) and direct chats (dm_<uidA>_<uidB>, sorted) and the
+      // client reuses an existing doc, so each kind is pinned down exactly:
+      // nobody can pre-create someone else's DM/Saved chat with themselves
+      // inside, or as a channel/group they control.
+      function chatCreateOk() {
+        let d = request.resource.data;
+        let me = request.auth.uid;
+        return d.keys().hasOnly(['isGroup', 'isChannel', 'name', 'memberUids', 'memberProfiles', 'adminUids',
+            'isPublic', 'inviteCode', 'lastMessage', 'createdAt', 'updatedAt'])
+          && d.memberUids is list && d.memberUids.size() >= 1 && d.memberUids.size() <= 200
+          && d.memberUids.toSet().size() == d.memberUids.size()
+          && me in d.memberUids
+          && d.memberProfiles is map && d.memberProfiles.keys().toSet() == d.memberUids.toSet()
+          && memberProfileOk(d.memberProfiles[me])
+          && d.get('lastMessage', null) == null
+          && d.createdAt == request.time
+          && d.updatedAt == request.time
+          && (savedCreateOk(d, me) || directCreateOk(d) || groupCreateOk(d, me));
+      }
+      function savedCreateOk(d, me) {
+        return chatId == 'saved_' + me
+          && d.memberUids == [me]
+          && d.isGroup == false && d.isChannel == false
+          && d.adminUids == []
+          && d.get('name', null) == null
+          && !('isPublic' in d) && !('inviteCode' in d);
+      }
+      function directCreateOk(d) {
+        return d.memberUids.size() == 2
+          && d.memberUids[0] < d.memberUids[1]
+          && chatId == 'dm_' + d.memberUids[0] + '_' + d.memberUids[1]
+          && d.isGroup == false && d.isChannel == false
+          && d.adminUids == []
+          && d.get('name', null) == null
+          && !('isPublic' in d) && !('inviteCode' in d)
+          && memberProfileOk(d.memberProfiles[d.memberUids[0]])
+          && memberProfileOk(d.memberProfiles[d.memberUids[1]])
+          && exists(userPath(d.memberUids[0]))
+          && exists(userPath(d.memberUids[1]));
+      }
+      function groupCreateOk(d, me) {
+        return chatId.matches('(grp|ch)_[0-9a-f-]{36}')
+          && d.isGroup == true
+          && d.isChannel == chatId.matches('ch_.+')
+          && d.adminUids == [me]
+          && d.name is string && d.name.size() >= 1 && d.name.size() <= 128
+          && d.isPublic is bool
+          && (d.isPublic
+            ? d.get('inviteCode', null) == null
+            : (d.inviteCode is string && d.inviteCode.size() >= 16 && d.inviteCode.size() <= 64));
+      }
+      allow create: if isSignedIn() && chatCreateOk();
+
+      // Inviting people into a plain group (any member; channels need
+      // admin rights): memberUids only grows, only the newcomers' profiles
+      // are written, nothing else changes.
       function isMemberAddition() {
-        return request.resource.data.memberUids.hasAll(resource.data.memberUids)
-          && request.resource.data.adminUids == resource.data.adminUids
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["memberUids", "memberProfiles"]);
+        let n = request.resource.data;
+        let o = resource.data;
+        let added = n.memberUids.toSet().difference(o.memberUids.toSet());
+        return o.get('isGroup', false) == true
+          && o.get('isChannel', false) != true
+          && n.diff(o).affectedKeys().hasOnly(["memberUids", "memberProfiles"])
+          && n.memberUids.hasAll(o.memberUids)
+          && added.size() >= 1 && added.size() <= 50
+          && n.memberUids.size() == o.memberUids.size() + added.size()
+          && n.memberProfiles is map
+          && n.memberProfiles.diff(o.get('memberProfiles', {})).affectedKeys() == added
+          && n.memberProfiles.diff(o.get('memberProfiles', {})).addedKeys() == added;
       }
       // `readBy` maps uid -> when they last read; a member may only touch
-      // their OWN entry.
-      // The entry must be the server time (the client writes serverTimestamp()).
+      // their OWN entry, and only with the server time.
       function readByChangeOk() {
         return !request.resource.data.diff(resource.data).affectedKeys().hasAny(["readBy"])
           || (request.resource.data.readBy.diff(resource.data.get('readBy', {})).affectedKeys().hasOnly([request.auth.uid])
             && request.resource.data.readBy[request.auth.uid] == request.time);
       }
-      // `deliveredTo` is the same shape as `readBy` (uid -> when that member's
-      // client received the latest message); a member may only touch their
-      // OWN entry.
+      // `deliveredTo` is the same shape as `readBy`.
       function deliveredToChangeOk() {
         return !request.resource.data.diff(resource.data).affectedKeys().hasAny(["deliveredTo"])
           || (request.resource.data.deliveredTo.diff(resource.data.get('deliveredTo', {})).affectedKeys().hasOnly([request.auth.uid])
             && request.resource.data.deliveredTo[request.auth.uid] == request.time);
       }
-      // The chat-list preview. Two legitimate writers:
+      // A preview naming ANOTHER author must point (`id`) at that author's
+      // real message with the same time.
+      function previewMatchesMessage(lm) {
+        let msgPath = /databases/$(database)/documents/chats/$(chatId)/messages/$(lm.id);
+        return lm.get('id', null) is string
+          && existsAfter(msgPath)
+          && getAfter(msgPath).data.senderUid == lm.senderUid
+          && math.abs(getAfter(msgPath).data.createdAt.toMillis() - lm.createdAt.toMillis()) <= 1;
+      }
+      // The chat-list preview, only by those who may post here. Two writers:
       //  - sendMessage(): lastMessage.senderUid is the sender and its
       //    createdAt is the server time (same batch => same request.time);
       //  - editMessage()/deleteMessage() fixing the preview: lastMessage is
-      //    then the ONLY key touched, keeps the older message's time (which
-      //    can't be in the future) and may name another author, or be null.
+      //    then the ONLY key touched and keeps the older message's time; when
+      //    it names someone else it must reference that real message.
       function lastMessageChangeOk() {
         let changed = request.resource.data.diff(resource.data).affectedKeys();
         let lm = request.resource.data.get('lastMessage', null);
         return !changed.hasAny(["lastMessage"])
-          || lm == null
-          || (lm is map
-            && lm.keys().hasOnly(['content', 'senderUid', 'createdAt'])
-            && lm.content is string && lm.content.size() <= 4100
-            && lm.senderUid is string
-            && ((lm.senderUid == request.auth.uid && lm.createdAt == request.time)
-              || (changed.hasOnly(["lastMessage"]) && lm.createdAt is timestamp && lm.createdAt <= request.time)));
+          || (canPostHere()
+            && (lm == null
+              || (lm is map
+                && lm.keys().hasOnly(['id', 'content', 'senderUid', 'createdAt'])
+                && lm.content is string && lm.content.size() <= 4100
+                && lm.senderUid is string
+                && nullOrStr(lm.get('id', null), 200)
+                && ((lm.senderUid == request.auth.uid && lm.createdAt == request.time)
+                  || (changed.hasOnly(["lastMessage"]) && lm.createdAt is timestamp && lm.createdAt <= request.time
+                    && (lm.senderUid == request.auth.uid || previewMatchesMessage(lm)))))));
       }
       function updatedAtChangeOk() {
         return !request.resource.data.diff(resource.data).affectedKeys().hasAny(["updatedAt"])
-          || request.resource.data.updatedAt == request.time;
+          || (canPostHere() && request.resource.data.updatedAt == request.time);
       }
-      // Leaving yourself: your uid disappears from memberUids/adminUids and
-      // nothing else about the member list changes.
+      // Leaving a group/channel yourself: your uid disappears from memberUids
+      // and adminUids and your memberProfiles entry is removed - nothing else
+      // (in particular nobody can promote themselves on the way out).
       function isSelfLeave() {
-        return request.resource.data.memberUids.toSet() == resource.data.memberUids.toSet().difference([request.auth.uid].toSet())
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["memberUids", "adminUids", "memberProfiles"]);
+        let me = request.auth.uid;
+        let n = request.resource.data;
+        let o = resource.data;
+        return o.get('isGroup', false) == true
+          && n.diff(o).affectedKeys().hasOnly(["memberUids", "adminUids", "memberProfiles"])
+          && n.memberUids.toSet() == o.memberUids.toSet().difference([me].toSet())
+          && n.memberUids.size() < o.memberUids.size()
+          && n.get('adminUids', []).toSet() == o.get('adminUids', []).toSet().difference([me].toSet())
+          && n.get('adminUids', []).size() <= o.get('adminUids', []).size()
+          && n.get('memberProfiles', {}).diff(o.get('memberProfiles', {})).affectedKeys().hasOnly([me])
+          && !(me in n.get('memberProfiles', {}));
       }
       // Pinning/unpinning a message: any member in a direct chat, admins
-      // only in a group/channel (same bar as renaming/kicking there).
+      // only in a group/channel.
       function isPinChange() {
-        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["pinnedMessageId"]);
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["pinnedMessageId"])
+          && nullOrStr(request.resource.data.pinnedMessageId, 200);
+      }
+      // Admins of a group/channel: rename, photo, description, public/private,
+      // invite code, kick/promote/mute, invite, pin - with sane types.
+      function chatAdminUpdateOk() {
+        let n = request.resource.data;
+        let diff = n.diff(resource.data);
+        let ch = diff.addedKeys().union(diff.changedKeys());
+        return request.auth.uid in resource.data.get('adminUids', [])
+          && resource.data.get('isGroup', false) == true
+          && diff.affectedKeys().hasOnly(['name', 'description', 'avatarUrl', 'isPublic', 'inviteCode', 'memberUids',
+            'adminUids', 'memberProfiles', 'mutedUids', 'pinnedMessageId'])
+          && (!('name' in ch) || (n.name is string && n.name.size() >= 1 && n.name.size() <= 128))
+          && (!('description' in ch) || nullOrStr(n.description, 1000))
+          && (!('avatarUrl' in ch) || nullOrStr(n.avatarUrl, 300000))
+          && (!('isPublic' in ch) || n.isPublic is bool)
+          && (!('inviteCode' in ch) || n.inviteCode == null
+            || (n.inviteCode is string && n.inviteCode.size() >= 16 && n.inviteCode.size() <= 64))
+          && (!('memberUids' in ch) || n.memberUids is list)
+          && (!('adminUids' in ch) || (n.adminUids is list && n.adminUids.size() <= 100))
+          && (!('mutedUids' in ch) || n.mutedUids is list)
+          && (!('memberProfiles' in ch) || n.memberProfiles is map)
+          && (!('pinnedMessageId' in ch) || nullOrStr(n.pinnedMessageId, 200));
       }
       // Joining a group/channel yourself. Touches nothing but memberUids
-      // (gains exactly your own uid) and your own memberProfiles entry. Public
-      // chats are open to anyone; a private one needs the invite code, which
-      // the joiner sends inside their own profile entry (`joinCode`) and which
-      // must equal the chat's stored `inviteCode` - non-members cannot read
-      // that, so only someone holding the link can produce it.
+      // (gains exactly your own uid) and your own memberProfiles entry, which
+      // must be your real username/name. Public chats are open to anyone; a
+      // private one needs the invite code, which the joiner sends inside
+      // their own profile entry (`joinCode`) and which must equal the chat's
+      // stored `inviteCode` - non-members cannot read that.
       function isSelfJoin() {
         let me = request.auth.uid;
+        let p = request.resource.data.memberProfiles[me];
         return !(me in resource.data.memberUids)
           && resource.data.get('isGroup', false) == true
           && request.resource.data.memberUids.toSet() == resource.data.memberUids.toSet().union([me].toSet())
-          && request.resource.data.adminUids == resource.data.adminUids
+          && request.resource.data.memberUids.size() == resource.data.memberUids.size() + 1
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["memberUids", "memberProfiles"])
           && request.resource.data.memberProfiles.diff(resource.data.get('memberProfiles', {})).affectedKeys().hasOnly([me])
+          && memberProfileOk(p)
+          && p.username == get(userPath(me)).data.username
+          && p.displayName == get(userPath(me)).data.displayName
           && (resource.data.get('isPublic', false) == true
             || (resource.data.get('inviteCode', null) != null
-              && request.resource.data.memberProfiles[me].get('joinCode', null) == resource.data.inviteCode));
+              && p.get('joinCode', null) == resource.data.inviteCode));
       }
       allow update: if isSignedIn() && isSelfJoin();
       allow update: if isSignedIn() && request.auth.uid in resource.data.memberUids
         && (
-          // any member may bump the "last message" preview when sending and
-          // mark the chat read / delivered for themselves
+          // a member bumps the "last message" preview when sending and
+          // marks the chat read / delivered for themselves
           (request.resource.data.diff(resource.data).affectedKeys().hasOnly(["updatedAt", "lastMessage", "readBy", "deliveredTo"])
             && readByChangeOk()
             && deliveredToChangeOk()
             && lastMessageChangeOk()
             && updatedAtChangeOk())
-          // any member may invite more people into a plain group; channels
-          // need admin rights even just to invite
-          || (resource.data.isChannel != true && isMemberAddition())
-          // any member may leave a group/channel on their own
+          || isMemberAddition()
           || isSelfLeave()
-          || (isPinChange() && (resource.data.isGroup != true || request.auth.uid in resource.data.adminUids))
-          // kicking someone, promoting/demoting, renaming, ... needs admin
-          // rights on both groups and channels
-          || request.auth.uid in resource.data.adminUids
+          || (isPinChange() && (resource.data.get('isGroup', false) != true || request.auth.uid in resource.data.get('adminUids', [])))
+          || chatAdminUpdateOk()
         );
       allow delete: if false;
 
@@ -278,18 +505,52 @@ service cloud.firestore {
         return request.auth.uid in chatData().get('mutedUids', []);
       }
       function isGloballyMuted() {
-        return exists(/databases/$(database)/documents/users/$(request.auth.uid))
-          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('mutedGlobally', false) == true;
+        return exists(userPath(request.auth.uid))
+          && get(userPath(request.auth.uid)).data.get('mutedGlobally', false) == true;
       }
 
       match /messages/{messageId} {
+        // Sender fields must be the author's real profile values - nobody
+        // can post under another name/username (or as the site admin).
+        function senderOk(d) {
+          let u = get(userPath(request.auth.uid)).data;
+          return d.senderUid == request.auth.uid
+            && d.senderUsername == u.username
+            && d.senderDisplayName == u.displayName
+            && d.senderAvatarColor == u.avatarColor
+            && (!('senderEmojiStatus' in d) || d.senderEmojiStatus == u.get('emojiStatus', null))
+            && (!('senderNameColor' in d) || d.senderNameColor == u.get('nameColor', null));
+        }
+        function pollOptionOk(opts, i) {
+          return i >= opts.size() || (opts[i] is string && opts[i].size() <= 300);
+        }
+        // A new poll: 2..10 short options, no votes yet.
+        function newPollOk(p) {
+          return p is map
+            && p.keys().hasOnly(['question', 'options', 'votes'])
+            && p.question is string && p.question.size() <= 4000
+            && p.options is list && p.options.size() >= 2 && p.options.size() <= 10
+            && pollOptionOk(p.options, 0) && pollOptionOk(p.options, 1) && pollOptionOk(p.options, 2)
+            && pollOptionOk(p.options, 3) && pollOptionOk(p.options, 4) && pollOptionOk(p.options, 5)
+            && pollOptionOk(p.options, 6) && pollOptionOk(p.options, 7) && pollOptionOk(p.options, 8)
+            && pollOptionOk(p.options, 9)
+            && p.votes == {};
+        }
+        function replyToOk(r) {
+          return r is map
+            && r.keys().hasOnly(['id', 'name', 'text', 'type'])
+            && r.id is string && r.id.size() <= 200
+            && r.name is string && r.name.size() <= 200
+            && r.text is string && r.text.size() <= 1000
+            && r.type is string && r.type.size() <= 16;
+        }
         // Shape/size of a new message, mirroring sendMessage(): text and poll
         // questions are capped like MAX_MESSAGE_LENGTH (4000), an image is a
         // base64 data URL the client keeps under ~700 KB (cap 900 000 chars
         // keeps the doc below Firestore's 1 MiB limit). A voice message is a
         // base64 data:audio/ URL (client cap ~600 KB, rules cap 700 000 chars)
         // with its length in seconds (the client stops recording at 60).
-        // createdAt is server time.
+        // createdAt is server time. No other keys.
         function voiceShapeOk(d) {
           return d.content.size() <= 700000
             && d.content.matches('data:audio/[A-Za-z0-9.+-]+(;[A-Za-z0-9=.+-]+)*;base64,[A-Za-z0-9+/=]*')
@@ -298,11 +559,20 @@ service cloud.firestore {
         }
         function messageShapeOk() {
           let d = request.resource.data;
-          return d.content is string
+          return d.keys().hasOnly(['senderUid', 'senderUsername', 'senderDisplayName', 'senderAvatarColor',
+              'senderEmojiStatus', 'senderNameColor', 'content', 'type', 'createdAt', 'replyTo', 'forwardedFrom',
+              'poll', 'duration'])
+            && d.keys().hasAll(['senderUid', 'senderUsername', 'senderDisplayName', 'senderAvatarColor', 'content', 'type', 'createdAt'])
+            && d.content is string
             && d.type in ['text', 'image', 'poll', 'voice']
             && ((d.type == 'image' && d.content.size() <= 900000)
               || (d.type == 'voice' && voiceShapeOk(d))
               || (d.type in ['text', 'poll'] && d.content.size() <= 4000))
+            && (d.type == 'voice' || !('duration' in d))
+            && ((d.type == 'poll') == ('poll' in d))
+            && (!('poll' in d) || newPollOk(d.poll))
+            && (!('replyTo' in d) || replyToOk(d.replyTo))
+            && (!('forwardedFrom' in d) || (d.forwardedFrom is string && d.forwardedFrom.size() <= 200))
             && d.createdAt == request.time;
         }
         allow read: if isSignedIn() && request.auth.uid in chatData().memberUids;
@@ -310,29 +580,83 @@ service cloud.firestore {
           && request.auth.uid in chatData().memberUids
           && request.resource.data.senderUid == request.auth.uid
           && messageShapeOk()
+          && senderOk(request.resource.data)
           && canPostIn()
           && !isChatMuted()
           && !isGloballyMuted();
-        // A poll vote may only touch `poll.votes` - the question/options
-        // text must come through unchanged, so voting can never be used to
-        // rewrite what the poll actually says.
-        function pollVoteOk() {
-          return !('poll' in request.resource.data)
-            || (request.resource.data.poll.question == resource.data.poll.question
-              && request.resource.data.poll.options == resource.data.poll.options);
+
+        // One key of a uid list (a reaction emoji / a poll option): left as
+        // is, or exactly the requester's own uid added or removed.
+        function listToggleOk(o, n) {
+          let me = request.auth.uid;
+          return n is list && o is list
+            && ((!(me in o) && n.size() == o.size() + 1 && n.toSet() == o.toSet().union([me].toSet()))
+              || ((me in o) && n.toSet() == o.toSet().difference([me].toSet())));
         }
-        // Members may change a message's `reactions` map (emoji -> list of
-        // uids) or vote on its `poll`; only the author may edit its text.
-        // Sender and time are immutable.
+        function reactionKeyOk(e, aff, o, n) {
+          return !(e in aff) || listToggleOk(o.get(e, []), n.get(e, []));
+        }
+        // toggleReaction(): only the known reaction emoji, at most two of them
+        // per write (add one + drop the oldest), each changed only by your uid.
+        function reactionsUpdateOk() {
+          let o = resource.data.get('reactions', {});
+          let n = request.resource.data.reactions;
+          let aff = n.diff(o).affectedKeys();
+          return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["reactions"])
+            && n is map && n.size() <= 20
+            && aff.size() <= 2
+            && aff.hasOnly(["👍", "❤️", "😂", "😮", "😢", "🔥", "🎉", "🤔", "👏", "💯", "🥃", "😍", "🤝", "👀", "🙏", "💀", "🤡", "🫡", "💔", "⚡"])
+            && reactionKeyOk("👍", aff, o, n) && reactionKeyOk("❤️", aff, o, n) && reactionKeyOk("😂", aff, o, n)
+            && reactionKeyOk("😮", aff, o, n) && reactionKeyOk("😢", aff, o, n) && reactionKeyOk("🔥", aff, o, n)
+            && reactionKeyOk("🎉", aff, o, n) && reactionKeyOk("🤔", aff, o, n) && reactionKeyOk("👏", aff, o, n)
+            && reactionKeyOk("💯", aff, o, n) && reactionKeyOk("🥃", aff, o, n) && reactionKeyOk("😍", aff, o, n)
+            && reactionKeyOk("🤝", aff, o, n) && reactionKeyOk("👀", aff, o, n) && reactionKeyOk("🙏", aff, o, n)
+            && reactionKeyOk("💀", aff, o, n) && reactionKeyOk("🤡", aff, o, n) && reactionKeyOk("🫡", aff, o, n)
+            && reactionKeyOk("💔", aff, o, n) && reactionKeyOk("⚡", aff, o, n);
+        }
+        function voteKeyOk(k, aff, o, n) {
+          return !(k in aff)
+            || (int(k) < resource.data.poll.options.size() && listToggleOk(o.get(k, []), n.get(k, [])));
+        }
+        function myVote(n, k) {
+          return request.auth.uid in n.get(k, []) ? 1 : 0;
+        }
+        // votePoll(): only poll.votes changes (question/options stay), at most
+        // two options per write (move a vote), each changed only by your uid,
+        // and you end up with at most one vote.
+        function pollVoteOk() {
+          let o = resource.data.poll.get('votes', {});
+          let n = request.resource.data.poll.votes;
+          let aff = n.diff(o).affectedKeys();
+          return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["poll"])
+            && resource.data.get('type', '') == 'poll'
+            && request.resource.data.poll.diff(resource.data.poll).affectedKeys().hasOnly(["votes"])
+            && n is map
+            && aff.size() <= 2
+            && aff.hasOnly(['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'])
+            && voteKeyOk('0', aff, o, n) && voteKeyOk('1', aff, o, n) && voteKeyOk('2', aff, o, n)
+            && voteKeyOk('3', aff, o, n) && voteKeyOk('4', aff, o, n) && voteKeyOk('5', aff, o, n)
+            && voteKeyOk('6', aff, o, n) && voteKeyOk('7', aff, o, n) && voteKeyOk('8', aff, o, n)
+            && voteKeyOk('9', aff, o, n)
+            && myVote(n, '0') + myVote(n, '1') + myVote(n, '2') + myVote(n, '3') + myVote(n, '4')
+              + myVote(n, '5') + myVote(n, '6') + myVote(n, '7') + myVote(n, '8') + myVote(n, '9') <= 1;
+        }
+        // The author edits the text of their own text message.
+        function editOk() {
+          let n = request.resource.data;
+          return resource.data.senderUid == request.auth.uid
+            && resource.data.get('type', 'text') == 'text'
+            && n.diff(resource.data).affectedKeys().hasOnly(["content", "editedAt"])
+            && n.content is string && n.content.size() >= 1 && n.content.size() <= 4000
+            && n.editedAt == request.time;
+        }
+        // Members react, vote and edit their own text; a muted member (in this
+        // chat or site-wide) can do none of it.
         allow update: if isSignedIn()
           && request.auth.uid in chatData().memberUids
-          && (
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(["reactions"])
-            || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(["poll"]) && pollVoteOk())
-            // the author may edit their own message text
-            || (resource.data.senderUid == request.auth.uid
-              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["content", "editedAt"]))
-          );
+          && !isChatMuted()
+          && !isGloballyMuted()
+          && (editOk() || reactionsUpdateOk() || pollVoteOk());
         // Anyone may delete their own message; the admins of a group/channel
         // may clean up their chat, and the site admin and moderators may
         // delete any message anywhere, for moderation.
@@ -342,8 +666,12 @@ service cloud.firestore {
 
       match /typing/{uid} {
         allow read: if isSignedIn() && request.auth.uid in chatData().memberUids;
-        // only members may leave typing marks in a chat
-        allow write: if isOwner(uid) && request.auth.uid in chatData().memberUids;
+        // only members leave typing marks, under their own display name
+        allow create, update: if isOwner(uid) && request.auth.uid in chatData().memberUids
+          && request.resource.data.keys().hasOnly(['username', 'updatedAt'])
+          && request.resource.data.username == get(userPath(uid)).data.displayName
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if isOwner(uid);
       }
     }
   }
