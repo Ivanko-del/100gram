@@ -1,9 +1,21 @@
-import { ChangeEvent, FormEvent, KeyboardEvent, useRef, useState } from "react";
+import {
+  ChangeEvent,
+  ClipboardEvent,
+  DragEvent,
+  FormEvent,
+  KeyboardEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { BarChart3, Image as ImageIcon, Send, X } from "lucide-react";
 import { DataError } from "../data/firestore-api";
 import { compressImageToDataUrl } from "../utils/image";
 import { isEnterSends } from "../utils/prefs";
+import { clearDraft, flushAllDrafts, getDraft, scheduleDraftSave, setDraft } from "../utils/drafts";
 import { MAX_MESSAGE_LENGTH, MAX_POLL_OPTIONS, MIN_POLL_OPTIONS } from "../constants";
+import "../styles/composer.css";
 
 interface Props {
   onSend: (content: string) => void;
@@ -11,12 +23,36 @@ interface Props {
   onSendPoll?: (question: string, options: string[]) => void;
   onTyping: (isTyping: boolean) => void;
   disabled?: boolean;
+  /** Identifies the chat whose unsent text should be kept as a draft
+   * (localStorage). The component may stay mounted across chat switches -
+   * a changed key saves the old chat's text and loads the new one's. */
+  draftKey?: string;
 }
 
 const MAX_TEXTAREA_HEIGHT = 140;
+/** Upper bound for one paste / drop, so a stray folder drag can't flood the chat. */
+const MAX_IMAGES_PER_BATCH = 10;
 
-export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping, disabled }: Props) {
-  const [value, setValue] = useState("");
+/** All files carried by a clipboard / drag payload. Some browsers expose
+ * pasted screenshots only via `items`, not `files`. */
+function filesFrom(dt: DataTransfer | null): File[] {
+  if (!dt) return [];
+  const files = Array.from(dt.files ?? []);
+  if (files.length) return files;
+  return Array.from(dt.items ?? [])
+    .filter((item) => item.kind === "file")
+    .map((item) => item.getAsFile())
+    .filter((f): f is File => f !== null);
+}
+
+const isImage = (f: File) => f.type.startsWith("image/");
+
+function draggingFiles(e: DragEvent): boolean {
+  return Array.from(e.dataTransfer?.types ?? []).includes("Files");
+}
+
+export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping, disabled, draftKey }: Props) {
+  const [value, setValue] = useState(() => (draftKey ? getDraft(draftKey) : ""));
   const [showGifInput, setShowGifInput] = useState(false);
   const [gifUrl, setGifUrl] = useState("");
   const [showPollForm, setShowPollForm] = useState(false);
@@ -26,14 +62,55 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
   const [mediaError, setMediaError] = useState<string | null>(null);
   const typingTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const dragDepth = useRef(0);
+  // Latest text, read by the draft-key cleanup below (which closes over the
+  // *previous* key, so it must not close over a stale value too).
+  const valueRef = useRef(value);
+  valueRef.current = value;
+
+  // Chat switch without remount: persist the outgoing chat's text right away
+  // (cleanup runs with the old key), then load the incoming chat's draft.
+  // Layout effect so the old chat's text never flashes in the new chat.
+  useLayoutEffect(() => {
+    if (!draftKey) return;
+    setValue(getDraft(draftKey));
+    setMediaError(null);
+    return () => setDraft(draftKey, valueRef.current);
+  }, [draftKey]);
+
+  // Don't lose a still-debounced draft when the tab is closed / backgrounded.
+  useEffect(() => {
+    const flush = () => flushAllDrafts();
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flushAllDrafts();
+    };
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
+  // Keeps the textarea height in sync with its content - after typing, after
+  // sending (shrinks back) and after a draft is loaded on chat switch.
+  useLayoutEffect(() => {
+    if (textareaRef.current) autoGrow(textareaRef.current);
+  }, [value]);
 
   function autoGrow(el: HTMLTextAreaElement) {
     el.style.height = "auto";
     el.style.height = Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT) + "px";
   }
 
+  function focusInput() {
+    textareaRef.current?.focus();
+  }
+
   function handleChange(v: string) {
     setValue(v);
+    if (draftKey) scheduleDraftSave(draftKey, v);
     onTyping(true);
     if (typingTimeout.current) clearTimeout(typingTimeout.current);
     typingTimeout.current = setTimeout(() => onTyping(false), 1500);
@@ -49,8 +126,9 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
     }
     onSend(trimmed);
     setValue("");
+    if (draftKey) clearDraft(draftKey);
     onTyping(false);
-    if (textareaRef.current) textareaRef.current.style.height = "auto";
+    focusInput();
   }
 
   // Enter sends the message; Shift+Enter (or a pasted/typed newline) keeps
@@ -65,20 +143,90 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
     }
   }
 
-  async function onPickPhoto(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
+  /** Single path for every way an image enters the composer (photo button,
+   * clipboard paste, drag & drop): compress to a base64 data URL and send. */
+  async function sendImageFiles(files: File[]) {
+    if (disabled || uploadingPhoto || files.length === 0) return;
+    const images = files.filter(isImage);
+    if (images.length === 0) {
+      setMediaError("Можна надіслати лише зображення");
+      return;
+    }
     setMediaError(null);
     setUploadingPhoto(true);
     try {
-      const dataUrl = await compressImageToDataUrl(file, 900, 0.75);
-      onSendImage(dataUrl);
+      for (const file of images.slice(0, MAX_IMAGES_PER_BATCH)) {
+        const dataUrl = await compressImageToDataUrl(file, 900, 0.75);
+        onSendImage(dataUrl);
+      }
+      if (images.length > MAX_IMAGES_PER_BATCH) {
+        setMediaError(`Надіслано лише перші ${MAX_IMAGES_PER_BATCH} зображень`);
+      }
     } catch (err) {
       setMediaError(err instanceof DataError ? err.message : "Не вдалося надіслати фото");
     } finally {
       setUploadingPhoto(false);
     }
+  }
+
+  function onPickPhoto(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    void sendImageFiles([file]);
+  }
+
+  // Pasting a screenshot / copied image sends it like the photo button.
+  // If the clipboard also carries plain text (e.g. cells copied from a
+  // spreadsheet come with a rendered image too), the text paste wins.
+  function onPaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    const images = filesFrom(e.clipboardData).filter(isImage);
+    if (images.length === 0) return;
+    if (e.clipboardData.getData("text/plain").trim()) return;
+    e.preventDefault();
+    void sendImageFiles(images);
+  }
+
+  // Drag & drop. dragenter/dragleave also fire for every child element, so
+  // a depth counter decides when the pointer has really left the composer.
+  function onDragEnter(e: DragEvent<HTMLDivElement>) {
+    if (!draggingFiles(e) || disabled) return;
+    e.preventDefault();
+    dragDepth.current += 1;
+    setDragActive(true);
+  }
+
+  function onDragOver(e: DragEvent<HTMLDivElement>) {
+    if (!draggingFiles(e) || disabled) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  }
+
+  function onDragLeave(e: DragEvent<HTMLDivElement>) {
+    if (!draggingFiles(e)) return;
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragActive(false);
+  }
+
+  function onDrop(e: DragEvent<HTMLDivElement>) {
+    if (!draggingFiles(e)) return;
+    e.preventDefault();
+    dragDepth.current = 0;
+    setDragActive(false);
+    void sendImageFiles(filesFrom(e.dataTransfer));
+  }
+
+  function closeGifInput() {
+    setShowGifInput(false);
+  }
+
+  // Escape closes the GIF / poll forms and hands focus back to the textarea.
+  function onFormKeyDown(e: KeyboardEvent<HTMLFormElement>, close: () => void) {
+    if (e.key !== "Escape" || e.nativeEvent.isComposing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+    focusInput();
   }
 
   function onSubmitGif(e: FormEvent) {
@@ -92,6 +240,7 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
     onSendImage(url);
     setGifUrl("");
     setShowGifInput(false);
+    focusInput();
   }
 
   function closePollForm() {
@@ -115,13 +264,26 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
     setMediaError(null);
     onSendPoll?.(question, options);
     closePollForm();
+    focusInput();
   }
 
   return (
-    <div>
+    <div
+      className={`composer${dragActive ? " composer--drag" : ""}`}
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      {dragActive && (
+        <div className="composer-drop-overlay" aria-hidden="true">
+          <ImageIcon size={22} />
+          <span>Відпустіть, щоб надіслати фото</span>
+        </div>
+      )}
       {mediaError && <div className="auth-error message-media-error">{mediaError}</div>}
       {showGifInput && (
-        <form className="gif-url-bar" onSubmit={onSubmitGif}>
+        <form className="gif-url-bar" onSubmit={onSubmitGif} onKeyDown={(e) => onFormKeyDown(e, closeGifInput)}>
           <input
             value={gifUrl}
             onChange={(e) => setGifUrl(e.target.value)}
@@ -131,13 +293,13 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
           <button className="btn-primary" type="submit" disabled={!gifUrl.trim()}>
             Надіслати
           </button>
-          <button type="button" className="btn-ghost" onClick={() => setShowGifInput(false)}>
+          <button type="button" className="btn-ghost" aria-label="Закрити" onClick={closeGifInput}>
             <X size={16} />
           </button>
         </form>
       )}
       {showPollForm && (
-        <form className="poll-composer" onSubmit={onSubmitPoll}>
+        <form className="poll-composer" onSubmit={onSubmitPoll} onKeyDown={(e) => onFormKeyDown(e, closePollForm)}>
           <input
             value={pollQuestion}
             onChange={(e) => setPollQuestion(e.target.value)}
@@ -180,7 +342,7 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
         </form>
       )}
       <form className="message-input-bar" onSubmit={submit}>
-        <label className="icon-btn message-media-btn" title="Надіслати фото">
+        <label className="icon-btn message-media-btn" title="Надіслати фото (можна також вставити Ctrl+V або перетягнути)">
           {uploadingPhoto ? "…" : <ImageIcon size={17} />}
           <input type="file" accept="image/*" hidden disabled={disabled || uploadingPhoto} onChange={onPickPhoto} />
         </label>
@@ -211,14 +373,18 @@ export default function MessageInput({ onSend, onSendImage, onSendPoll, onTyping
           placeholder="Написати повідомлення…"
           rows={1}
           maxLength={MAX_MESSAGE_LENGTH}
-          onChange={(e) => {
-            handleChange(e.target.value);
-            autoGrow(e.target);
-          }}
+          onChange={(e) => handleChange(e.target.value)}
           onKeyDown={onKeyDown}
+          onPaste={onPaste}
           disabled={disabled}
         />
-        <button className="send-btn" type="submit" disabled={disabled || !value.trim()}>
+        <button
+          className="send-btn"
+          type="submit"
+          disabled={disabled || !value.trim()}
+          // Keep the textarea focused (and the mobile keyboard open) when tapping send.
+          onMouseDown={(e) => e.preventDefault()}
+        >
           <Send size={18} />
         </button>
       </form>
