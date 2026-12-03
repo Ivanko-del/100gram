@@ -301,17 +301,19 @@ function onSpoilerKey(e: KeyboardEvent<HTMLElement>) {
   }
 }
 
-function renderNodes(nodes: FormatNode[]): ReactNode[] {
+export type MentionRenderer = (token: string, key: number) => ReactNode;
+
+function renderNodes(nodes: FormatNode[], renderMention?: MentionRenderer): ReactNode[] {
   return nodes.map((n, i) => {
     switch (n.type) {
       case "text":
         return n.text;
       case "bold":
-        return <strong key={i} className="fmt-bold">{renderNodes(n.children)}</strong>;
+        return <strong key={i} className="fmt-bold">{renderNodes(n.children, renderMention)}</strong>;
       case "italic":
-        return <em key={i} className="fmt-italic">{renderNodes(n.children)}</em>;
+        return <em key={i} className="fmt-italic">{renderNodes(n.children, renderMention)}</em>;
       case "strike":
-        return <s key={i} className="fmt-strike">{renderNodes(n.children)}</s>;
+        return <s key={i} className="fmt-strike">{renderNodes(n.children, renderMention)}</s>;
       case "spoiler":
         // Reveal state lives on the DOM node's class (toggled directly), so
         // this stays a pure function without a component/hook; React never
@@ -328,7 +330,7 @@ function renderNodes(nodes: FormatNode[]): ReactNode[] {
             onClick={onSpoilerClick}
             onKeyDown={onSpoilerKey}
           >
-            {renderNodes(n.children)}
+            {renderNodes(n.children, renderMention)}
           </span>
         );
       case "code":
@@ -347,6 +349,7 @@ function renderNodes(nodes: FormatNode[]): ReactNode[] {
           </a>
         );
       case "mention":
+        if (renderMention) return renderMention(n.text, i);
         return <span key={i} className="mention">{n.text}</span>;
     }
   });
@@ -354,9 +357,9 @@ function renderNodes(nodes: FormatNode[]): ReactNode[] {
 
 /** Renders message text with formatting, mentions and links as React nodes.
  * Returns the plain string when there's nothing to format. */
-export function renderFormatted(text: string): ReactNode {
+export function renderFormatted(text: string, renderMention?: MentionRenderer): ReactNode {
   const nodes = parseFormatting(text);
   if (nodes.length === 0) return text;
   if (nodes.length === 1 && nodes[0].type === "text") return nodes[0].text;
-  return renderNodes(nodes);
+  return renderNodes(nodes, renderMention);
 }

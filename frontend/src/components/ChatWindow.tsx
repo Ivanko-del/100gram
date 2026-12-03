@@ -15,7 +15,7 @@ import {
   votePoll,
 } from "../data/firestore-api";
 import { useAuth } from "../context/AuthContext";
-import { FREE_REACTIONS_PER_MESSAGE, PREMIUM_REACTIONS_PER_MESSAGE, REACTIONS_PREMIUM, isSiteAdmin } from "../constants";
+import { REACTIONS_PREMIUM, isStaff, tierLimits } from "../constants";
 import { ChatMessage, ChatSummary } from "../types";
 import Avatar from "./Avatar";
 import UserName from "./UserName";
@@ -31,6 +31,7 @@ import ScrollToBottomButton from "./ScrollToBottomButton";
 import { findFirstUnreadIndex, formatDayLabel, groupByDay } from "../utils/dateGroups";
 import { stripFormatting } from "../utils/format";
 import "../styles/chatwindow.css";
+import ReportModal from "./ReportModal";
 
 interface Props {
   chat: ChatSummary;
@@ -70,8 +71,12 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [forwardMsg, setForwardMsg] = useState<ChatMessage | null>(null);
+  const [reportMsg, setReportMsg] = useState<ChatMessage | null>(null);
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const sentAt = useRef<number[]>([]);
+  // when the "typing" doc was last written (0 = not typing), so we write it
+  // every couple of seconds instead of on every keystroke
+  const typingSentAt = useRef(0);
   const messageListRef = useRef<HTMLDivElement>(null);
   // true until the freshly-opened chat has landed on its newest message (or
   // its unread divider) - drives an instant jump instead of a smooth-scroll
@@ -112,6 +117,8 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
     setSearchQuery("");
     setNewCount(0);
     setShowJump(false);
+    setTypingUsers([]);
+    typingSentAt.current = 0;
     freshOpen.current = true;
     nearBottom.current = true;
     distFromBottom.current = 0;
@@ -426,6 +433,14 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
 
   function handleTyping(isTyping: boolean) {
     if (!user) return;
+    const now = Date.now();
+    if (isTyping) {
+      if (now - typingSentAt.current < 2500) return;
+      typingSentAt.current = now;
+    } else {
+      if (typingSentAt.current === 0) return;
+      typingSentAt.current = 0;
+    }
     setTyping(chat.id, user.id, user.displayName, isTyping).catch(() => {});
   }
 
@@ -439,12 +454,24 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
       return;
     }
     setSendError(null);
-    const limit = user.isPremium ? PREMIUM_REACTIONS_PER_MESSAGE : FREE_REACTIONS_PER_MESSAGE;
+    const limit = tierLimits(user.premiumTier).reactions;
     toggleReaction(chat.id, message.id, user.id, emoji, mine, limit).catch((err) => setSendError(describeSendError(err)));
   }
 
   function handleDelete(messageId: string) {
-    deleteMessage(chat.id, messageId).catch((err) => setSendError(describeSendError(err)));
+    // deleting the newest message must also roll the chat-list preview back
+    const idx = messages.findIndex((m) => m.id === messageId);
+    const prev = messages[idx - 1];
+    // with a partly loaded history we cannot tell what came before, so leave the preview alone
+    const canRollBack = idx === messages.length - 1 && (!!prev || messages.length < pageSize);
+    const newLast = !canRollBack
+      ? undefined
+      : prev
+        ? { type: prev.type, content: prev.content, senderId: prev.sender.id, createdAt: prev.createdAt }
+        : null;
+    deleteMessage(chat.id, messageId, newLast).catch((err) => setSendError(describeSendError(err)));
+    // a deleted message must not stay behind as a dangling pinned banner
+    if (chat.pinnedMessageId === messageId && canPin) handleUnpin();
   }
 
   const query = searchQuery.trim().toLowerCase();
@@ -459,7 +486,7 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
   const isGroup = chat.isGroup;
   const isChannel = chat.isChannel;
   const isAdmin = !!user && chat.adminUids.includes(user.id);
-  const isAppAdmin = isSiteAdmin(user?.username);
+  const isAppAdmin = isStaff(user?.username, user?.siteRole);
   // Pinning: any member in a direct chat, admins only in a group/channel -
   // mirrored in firestore.rules' isPinChange() check.
   const canPin = !isGroup || isAdmin;
@@ -541,7 +568,7 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
             autoFocus
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Пошук у цьому чаті"
+            placeholder="Пошук у цьому чаті" aria-label="Пошук у цьому чаті"
           />
           {query && <span className="settings-hint">{shownMessages.length}</span>}
         </div>
@@ -592,7 +619,7 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
                       message={m}
                       isOwn={isOwn}
                       showSender={showSender}
-                      canDelete={isOwn || isAppAdmin}
+                      canDelete={isOwn || isAppAdmin || (isGroup && isAdmin)}
                       onDelete={handleDelete}
                       myUid={user?.id}
                       isPremium={user?.isPremium}
@@ -603,11 +630,15 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
                       onJump={jumpTo}
                       highlight={highlightId === m.id}
                       peerReadAt={!isGroup && !chat.isSaved && chat.peerId ? chat.readBy[chat.peerId] ?? null : undefined}
+                      peerDeliveredAt={!isGroup && !chat.isSaved && chat.peerId ? chat.deliveredTo?.[chat.peerId] ?? null : undefined}
                       onVote={handleVote}
                       canPin={canPin}
                       isPinned={chat.pinnedMessageId === m.id}
                       onPin={handlePin}
                       onUnpin={handleUnpin}
+                      onReport={setReportMsg}
+                      onMentionOpen={setProfileUid}
+                      onMentionMissing={(name) => setSendError(`Користувача @${name} не знайдено`)}
                     />
                   </Fragment>
                 );
@@ -618,7 +649,20 @@ export default function ChatWindow({ chat, chats = [] }: Props) {
         {(showJump || newCount > 0) && <ScrollToBottomButton count={newCount} onClick={jumpToBottom} />}
       </div>
 
-      {sendError && <div className="auth-error chat-send-error">{sendError}</div>}
+      {sendError && <div className="auth-error chat-send-error" role="status" aria-live="polite">{sendError}</div>}
+
+      {reportMsg && (
+        <ReportModal
+          targetUid={reportMsg.sender.id}
+          targetName={reportMsg.sender.displayName}
+          message={{
+            chatId: chat.id,
+            messageId: reportMsg.id,
+            text: reportMsg.type === "poll" ? reportMsg.poll?.question ?? "" : reportMsg.type === "image" ? "" : reportMsg.content,
+          }}
+          onClose={() => setReportMsg(null)}
+        />
+      )}
 
       {forwardMsg && <ForwardModal chats={targets} onPick={forwardTo} onClose={() => setForwardMsg(null)} />}
 

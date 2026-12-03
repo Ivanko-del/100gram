@@ -3,6 +3,13 @@ export interface UserBadge {
   color: string;
 }
 
+/** A user-made tab in the chat list ("Telegram folders"): a named set of chats. */
+export interface ChatFolder {
+  id: string;
+  name: string;
+  chatIds: string[];
+}
+
 export interface User {
   id: string;
   username: string;
@@ -12,7 +19,10 @@ export interface User {
   avatarColor: string;
   avatarUrl?: string | null;
   isPremium: boolean;
+  /** Active subscription level; null when no active subscription */
+  premiumTier?: PremiumTier | null;
   premiumUntil?: string | null;
+  siteRole?: SiteRole | null;
   grams: number;
   mutedGlobally?: boolean;
   /** Optional, ISO date (YYYY-MM-DD) */
@@ -37,6 +47,7 @@ export interface User {
   archivedChats?: string[];
   /** chatId -> ISO time the user removed it; it comes back on a newer message */
   hiddenChats?: Record<string, string>;
+  chatFolders?: ChatFolder[];
   badge?: UserBadge | null;
   showAdminBadge?: boolean;
 }
@@ -49,6 +60,7 @@ export interface PublicUser {
   avatarColor: string;
   avatarUrl?: string | null;
   isPremium: boolean;
+  premiumTier?: PremiumTier | null;
   lastSeenAt?: string;
   emojiStatus?: string | null;
   nameColor?: string | null;
@@ -79,9 +91,15 @@ export interface ChatSummary {
   lastMessage: { content: string; createdAt: string; senderId: string } | null;
   /** uid -> when that member last read the chat (drives unread badges and ✓✓) */
   readBy: Record<string, string>;
+  /** uid -> when that member's client last received a message (✓✓ grey). Direct chats only. */
+  deliveredTo?: Record<string, string>;
   updatedAt: string;
   /** id of the message shown in the pinned banner at the top of the chat */
   pinnedMessageId?: string | null;
+  /** Groups/channels: findable in search and joinable by anyone. Missing = private. */
+  isPublic?: boolean;
+  /** Private groups/channels: secret part of the invite link (members only can read it) */
+  inviteCode?: string | null;
 }
 
 export interface PollData {
@@ -106,6 +124,8 @@ export interface ChatMessage {
   content: string;
   type: "text" | "image" | "poll";
   createdAt: string;
+  /** true while the write is still local (queued/offline) - shown as ⏳ */
+  pending?: boolean;
   editedAt?: string | null;
   sender: MessageSender;
   /** emoji -> uids that reacted with it */
@@ -118,8 +138,15 @@ export interface ChatMessage {
   forwardedFrom?: string | null;
 }
 
+/** Subscription levels. */
+export type PremiumTier = "premium" | "max";
+
+/** Staff role handed out by the site admin (the admin itself is hardcoded). */
+export type SiteRole = "moderator";
+
 export interface PremiumPlan {
   id: string;
+  tier: PremiumTier;
   label: string;
   days: number;
   price: number;
@@ -133,4 +160,17 @@ export interface WalletTransaction {
   createdAt: string;
   direction: "in" | "out";
   counterparty: { username: string; displayName: string };
+}
+
+export interface Report {
+  id: string;
+  reporterUid: string;
+  targetUid: string;
+  chatId?: string | null;
+  messageId?: string | null;
+  messageText?: string | null;
+  reason: "spam" | "abuse" | "scam" | "illegal" | "other";
+  comment?: string | null;
+  createdAt: string;
+  status: "open" | "closed";
 }

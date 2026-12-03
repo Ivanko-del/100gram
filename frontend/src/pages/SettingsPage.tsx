@@ -3,25 +3,52 @@ import { useLocation, useNavigate } from "react-router-dom";
 import {
   ArrowLeft,
   Bell,
+  Brush,
   Cake,
+  Camera,
   Clock,
+  BatteryCharging,
   CornerDownLeft,
   Crown,
+  Flag,
+  FolderOpen,
+  Gift,
+  HardDrive,
+  CircleQuestionMark,
+  KeyRound,
+  Lightbulb,
+  MessageCircleQuestionMark,
+  ShieldCheck,
   LayoutList,
   Lock,
+  LogOut,
   MessageSquare,
   Palette,
+  Film,
+  Gem,
+  Image as ImageIcon,
+  MessageCircle,
+  PenLine,
+  Pin,
   Shield,
+  Smile,
+  Sparkles,
+  Star,
   User as UserIcon,
   Wallet,
 } from "lucide-react";
+import type { ReactNode } from "react";
 import {
   DataError,
+  assertOnline,
   buyPremium,
   changePassword,
+  closeReport,
   deleteAccount,
   getCurrentEmail,
   getUserProfile,
+  listOpenReports,
+  setGlobalMute,
   setUserBlocked,
   resetChatLockWithAccountPassword,
   setMyPhone,
@@ -34,22 +61,25 @@ import {
 import { useAuth } from "../context/AuthContext";
 import { useInstallPrompt } from "../hooks/useInstallPrompt";
 import { compressImageToDataUrl } from "../utils/image";
-import { isSoundEnabled, playNotificationSound, setSoundEnabled } from "../utils/sound";
 import {
   AVATAR_COLORS,
-  FREE_BIO_LIMIT,
-  FREE_PIN_LIMIT,
   NAME_COLORS,
   PROFILE_BANNERS,
   STATUS_EMOJIS,
   STATUS_TEXT_LIMIT,
   PREMIUM_AVATAR_COLORS,
-  PREMIUM_BIO_LIMIT,
-  PREMIUM_PIN_LIMIT,
-  PREMIUM_REACTIONS_PER_MESSAGE,
-  FREE_REACTIONS_PER_MESSAGE,
-  PREMIUM_PLANS, SITE_ADMIN_USERNAME, SMS_ENABLED, isSiteAdmin } from "../constants";
-import { PremiumPlan, PublicUser, User, WalletTransaction } from "../types";
+  PLANS_BY_TIER,
+  SITE_ADMIN_USERNAME,
+  SMS_ENABLED,
+  TIER_LIMITS,
+  TIER_META,
+  TIER_RANK,
+  isSiteAdmin,
+  isStaff,
+  tierLimits,
+} from "../constants";
+import { PremiumPlan, PremiumTier, PublicUser, Report, User, WalletTransaction } from "../types";
+import { REPORT_REASON_LABELS } from "../utils/reports";
 import Avatar from "../components/Avatar";
 import UserProfileModal from "../components/UserProfileModal";
 import { formatPhone, normalizePhone } from "../utils/phone";
@@ -61,6 +91,11 @@ import LockPrompt from "../components/LockPrompt";
 import LockSetupModal from "../components/LockSetupModal";
 import { clearChatLock } from "../data/chat-lock";
 import { useChatLock } from "../context/ChatLockContext";
+import DataTab from "./settings/DataTab";
+import FoldersTab from "./settings/FoldersTab";
+import { FaqTab, FeaturesTab, PolicyTab } from "./settings/InfoTabs";
+import NotificationsTab from "./settings/NotificationsTab";
+import PowerTab from "./settings/PowerTab";
 import {
   Accent,
   ChatBackground,
@@ -79,16 +114,53 @@ import {
   setFontSize,
 } from "../utils/prefs";
 
-type Tab = "profile" | "appearance" | "chats" | "privacy" | "wallet" | "premium" | "account";
+type Tab =
+  | "profile"
+  | "appearance"
+  | "chats"
+  | "notifications"
+  | "privacy"
+  | "data"
+  | "folders"
+  | "power"
+  | "wallet"
+  | "premium"
+  | "account"
+  | "reports"
+  | "faq"
+  | "features"
+  | "policy";
 
 interface TabProps {
   user: User;
+}
+
+/** Opens the chat with the site admin (the app's "support"). */
+function useSupportChat(user: User | null) {
+  const navigate = useNavigate();
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function open() {
+    if (!user) return;
+    setError(null);
+    setStarting(true);
+    try {
+      navigate(`/chat/${await startDirectChat(user, SITE_ADMIN_USERNAME)}`);
+    } catch (err) {
+      setError(err instanceof DataError ? err.message : "Не вдалося відкрити підтримку");
+      setStarting(false);
+    }
+  }
+
+  return { open, starting, error };
 }
 
 export default function SettingsPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { user, logout } = useAuth();
+  const support = useSupportChat(user);
   // The chat-list drawer can deep-link straight into a tab (wallet, premium)
   const initialTab = (location.state as { tab?: Tab } | null)?.tab;
   const [tab, setTab] = useState<Tab>(initialTab ?? "profile");
@@ -105,43 +177,78 @@ export default function SettingsPage() {
   return (
     <div className={`settings-layout ${tabOpened ? "mobile-show-detail" : ""}`}>
       <aside className="settings-nav">
-        <button className="icon-btn back-btn" onClick={() => navigate("/")}>
-          <ArrowLeft size={18} className="inline-icon" /> Назад до чатів
-        </button>
-        <button type="button" className="settings-profile-preview" onClick={() => setShowOwnProfile(true)}>
-          <Avatar name={user.displayName} color={user.avatarColor} photoUrl={user.avatarUrl} size={72} isPremium={user.isPremium} />
+        <div className="settings-nav-top">
+          <button type="button" className="header-icon-btn" onClick={() => navigate("/")} aria-label="Назад до чатів">
+            <ArrowLeft size={22} />
+          </button>
+        </div>
+
+        <div className="settings-hero">
+          <div className="settings-hero-avatar">
+            <button type="button" className="settings-hero-avatar-btn" onClick={() => setShowOwnProfile(true)} aria-label="Мій профіль">
+              <Avatar name={user.displayName} color={user.avatarColor} photoUrl={user.avatarUrl} size={96} isPremium={user.isPremium} tier={user.premiumTier} />
+            </button>
+            <button type="button" className="settings-hero-camera" onClick={() => openTab("profile")} aria-label="Змінити фото">
+              <Camera size={18} />
+            </button>
+          </div>
           <div className="settings-profile-name">{user.displayName}</div>
           <div className="settings-profile-username">@{user.username}</div>
-          {user.isPremium && <div className="premium-chip">⭐ Преміум активний</div>}
-        </button>
+        </div>
         {showOwnProfile && <UserProfileModal uid={user.id} onClose={() => setShowOwnProfile(false)} />}
-        <nav>
-          <button className={tab === "profile" ? "active" : ""} onClick={() => openTab("profile")}>
-            <UserIcon size={17} className="inline-icon" /> Профіль
-          </button>
-          <button className={tab === "appearance" ? "active" : ""} onClick={() => openTab("appearance")}>
-            <Palette size={17} className="inline-icon" /> Вигляд
-          </button>
-          <button className={tab === "chats" ? "active" : ""} onClick={() => openTab("chats")}>
-            <MessageSquare size={17} className="inline-icon" /> Чати і сповіщення
-          </button>
-          <button className={tab === "privacy" ? "active" : ""} onClick={() => openTab("privacy")}>
-            <Shield size={17} className="inline-icon" /> Конфіденційність
-          </button>
-          <div className="settings-nav-divider">Гаманець і підписка</div>
-          <button className={tab === "wallet" ? "active" : ""} onClick={() => openTab("wallet")}>
-            <Wallet size={17} className="inline-icon" /> Гаманець · {user.grams} ГРАМ
-          </button>
-          <button className={tab === "premium" ? "active" : ""} onClick={() => openTab("premium")}>
-            <Crown size={17} className="inline-icon" /> Преміум
-          </button>
-          <button className={tab === "account" ? "active" : ""} onClick={() => openTab("account")}>
-            <Lock size={17} className="inline-icon" /> Акаунт
-          </button>
+
+        <nav className="settings-groups">
+          <div className="settings-group">
+            <NavRow icon={<UserIcon size={18} />} color="#3b9cf0" label="Профіль" active={tab === "profile"} onClick={() => openTab("profile")} />
+            <NavRow icon={<KeyRound size={18} />} color="#e5546a" label="Акаунт" active={tab === "account"} onClick={() => openTab("account")} />
+            <NavRow icon={<MessageSquare size={18} />} color="#f0a03b" label="Налаштування чатів" active={tab === "chats"} onClick={() => openTab("chats")} />
+            <NavRow icon={<Lock size={18} />} color="#4cb05a" label="Конфіденційність" active={tab === "privacy"} onClick={() => openTab("privacy")} />
+            <NavRow icon={<Bell size={18} />} color="#ef5350" label="Сповіщення" active={tab === "notifications"} onClick={() => openTab("notifications")} />
+            <NavRow icon={<HardDrive size={18} />} color="#4a7cf0" label="Дані та сховище" active={tab === "data"} onClick={() => openTab("data")} />
+            <NavRow icon={<FolderOpen size={18} />} color="#1e9be8" label="Папки для чатів" active={tab === "folders"} onClick={() => openTab("folders")} />
+            <NavRow icon={<BatteryCharging size={18} />} color="#e8761e" label="Економія енергії" active={tab === "power"} onClick={() => openTab("power")} />
+            <NavRow icon={<Palette size={18} />} color="#8e6cf0" label="Вигляд" active={tab === "appearance"} onClick={() => openTab("appearance")} />
+          </div>
+
+          <div className="settings-group">
+            <NavRow
+              icon={<Star size={18} />}
+              color="linear-gradient(135deg, #8e6cf0, #5b8def)"
+              label="Преміум"
+              value={user.isPremium ? "Активний" : undefined}
+              active={tab === "premium"}
+              onClick={() => openTab("premium")}
+            />
+            <NavRow icon={<Wallet size={18} />} color="#29a9c4" label="Гаманець" value={`${user.grams} ГРАМ`} active={tab === "wallet"} onClick={() => openTab("wallet")} />
+            <NavRow icon={<Gift size={18} />} color="#f0842c" label="Надіслати подарунок" onClick={() => openTab("wallet")} />
+          </div>
+
+          {isStaff(user.username, user.siteRole) && (
+            <div className="settings-group">
+              <NavRow icon={<Flag size={18} />} color="#e5546a" label="🚩 Скарги" active={tab === "reports"} onClick={() => openTab("reports")} />
+            </div>
+          )}
+
+          <div className="settings-nav-divider">Допомога</div>
+          <div className="settings-group">
+            {!isSiteAdmin(user.username) && (
+              <NavRow
+                icon={<MessageCircleQuestionMark size={18} />}
+                color="#f0a03b"
+                label={support.starting ? "Відкриваємо…" : "Поставити запитання"}
+                onClick={support.open}
+              />
+            )}
+            <NavRow icon={<CircleQuestionMark size={18} />} color="#2f8fe6" label="Часті питання" active={tab === "faq"} onClick={() => openTab("faq")} />
+            <NavRow icon={<Lightbulb size={18} />} color="#8e6cf0" label="Можливості 100 ГРАМ" active={tab === "features"} onClick={() => openTab("features")} />
+            <NavRow icon={<ShieldCheck size={18} />} color="#4cb05a" label="Політика конфіденційності" active={tab === "policy"} onClick={() => openTab("policy")} />
+          </div>
+          {support.error && <div className="auth-error" role="alert">{support.error}</div>}
+
+          <div className="settings-group">
+            <NavRow icon={<LogOut size={18} />} color="#e5546a" label="Вийти" danger onClick={() => logout()} />
+          </div>
         </nav>
-        <button className="logout-btn" onClick={() => logout()}>
-          Вийти
-        </button>
       </aside>
 
       <main className="settings-content">
@@ -151,12 +258,50 @@ export default function SettingsPage() {
         {tab === "profile" && <ProfileTab user={user} />}
         {tab === "appearance" && <AppearanceTab user={user} />}
         {tab === "chats" && <ChatsTab />}
+        {tab === "notifications" && <NotificationsTab user={user} />}
+        {tab === "data" && <DataTab />}
+        {tab === "folders" && <FoldersTab user={user} />}
+        {tab === "power" && <PowerTab />}
+        {tab === "faq" && <FaqTab />}
+        {tab === "features" && <FeaturesTab />}
+        {tab === "policy" && <PolicyTab />}
         {tab === "privacy" && <PrivacyTab user={user} />}
         {tab === "wallet" && <WalletTab user={user} />}
         {tab === "premium" && <PremiumTab user={user} />}
         {tab === "account" && <AccountTab user={user} />}
+        {tab === "reports" && isStaff(user.username, user.siteRole) && <ReportsTab />}
       </main>
     </div>
+  );
+}
+
+/** One row of the settings list: a coloured icon square, a label and an
+ * optional value on the right, like the Telegram settings screen. */
+function NavRow({
+  icon,
+  color,
+  label,
+  value,
+  active,
+  danger,
+  onClick,
+}: {
+  icon: ReactNode;
+  color: string;
+  label: string;
+  value?: string;
+  active?: boolean;
+  danger?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button type="button" className={`settings-row ${active ? "active" : ""} ${danger ? "danger" : ""}`} onClick={onClick}>
+      <span className="settings-row-icon" style={{ background: color }}>
+        {icon}
+      </span>
+      <span className="settings-row-label">{label}</span>
+      {value && <span className="settings-row-value">{value}</span>}
+    </button>
   );
 }
 
@@ -176,7 +321,6 @@ function ProfileTab({ user }: TabProps) {
   const [nameColor, setNameColor] = useState(user.nameColor ?? "");
   const [banner, setBanner] = useState(user.profileBanner ?? "");
   const [gifUrl, setGifUrl] = useState("");
-  const [premiumHint, setPremiumHint] = useState(false);
 
   async function applyGifAvatar() {
     const url = gifUrl.trim();
@@ -199,12 +343,17 @@ function ProfileTab({ user }: TabProps) {
 
   async function onSave(e: FormEvent) {
     e.preventDefault();
+    const name = displayName.trim();
+    if (!name) {
+      setError("Ім'я не може бути порожнім");
+      return;
+    }
     setSaving(true);
     setError(null);
     setSaved(false);
     try {
       await updateProfile(user.id, {
-        displayName,
+        displayName: name,
         bio,
         avatarColor,
         birthDate: birthDate || null,
@@ -262,7 +411,7 @@ function ProfileTab({ user }: TabProps) {
       <h2>Профіль</h2>
 
       <div className="avatar-photo-picker">
-        <Avatar name={displayName || "?"} color={avatarColor} photoUrl={avatarUrl} size={88} isPremium={user.isPremium} />
+        <Avatar name={displayName || "?"} color={avatarColor} photoUrl={avatarUrl} size={88} isPremium={user.isPremium} tier={user.premiumTier} />
         <div className="avatar-photo-actions">
           <label className="btn-ghost avatar-upload-btn">
             {uploadingPhoto ? "Завантаження…" : avatarUrl ? "Змінити фото" : "Додати фото"}
@@ -275,7 +424,7 @@ function ProfileTab({ user }: TabProps) {
           )}
         </div>
       </div>
-      {photoError && <div className="auth-error">{photoError}</div>}
+      {photoError && <div className="auth-error" role="alert">{photoError}</div>}
 
       <label>
         Ім'я
@@ -286,10 +435,14 @@ function ProfileTab({ user }: TabProps) {
         <textarea
           value={bio}
           onChange={(e) => setBio(e.target.value)}
-          maxLength={user.isPremium ? PREMIUM_BIO_LIMIT : FREE_BIO_LIMIT}
+          maxLength={tierLimits(user.premiumTier).bio}
           rows={3}
         />
-        {!user.isPremium && <span className="settings-hint">З преміумом — до {PREMIUM_BIO_LIMIT} символів</span>}
+        {user.premiumTier !== "max" && (
+          <span className="settings-hint">
+            {user.premiumTier ? `З Максом — до ${TIER_LIMITS.max.bio} символів` : `З преміумом — до ${TIER_LIMITS.premium.bio} символів`}
+          </span>
+        )}
       </label>
       <label>
         Дата народження <span className="settings-hint">(необов'язково)</span>
@@ -332,11 +485,11 @@ function ProfileTab({ user }: TabProps) {
       <fieldset className="premium-fieldset" disabled={!user.isPremium}>
         <label>Емодзі-статус біля імені</label>
         <div className="emoji-grid">
-          <button type="button" className={`emoji-cell ${!emojiStatus ? "selected" : ""}`} onClick={() => setEmojiStatus("")}>
+          <button type="button" aria-label="Без емодзі-статусу" aria-pressed={!emojiStatus} className={`emoji-cell ${!emojiStatus ? "selected" : ""}`} onClick={() => setEmojiStatus("")}>
             ∅
           </button>
           {STATUS_EMOJIS.map((e) => (
-            <button type="button" key={e} className={`emoji-cell ${emojiStatus === e ? "selected" : ""}`} onClick={() => setEmojiStatus(e)}>
+            <button type="button" key={e} aria-label={`Емодзі-статус ${e}`} aria-pressed={emojiStatus === e} className={`emoji-cell ${emojiStatus === e ? "selected" : ""}`} onClick={() => setEmojiStatus(e)}>
               {e}
             </button>
           ))}
@@ -349,14 +502,14 @@ function ProfileTab({ user }: TabProps) {
 
         <label>Колір імені в чатах</label>
         <div className="color-swatches">
-          <button type="button" className={`swatch swatch-none ${!nameColor ? "selected" : ""}`} onClick={() => setNameColor("")}>
+          <button type="button" aria-label="Без кольору імені" aria-pressed={!nameColor} className={`swatch swatch-none ${!nameColor ? "selected" : ""}`} onClick={() => setNameColor("")}>
             ∅
           </button>
           {NAME_COLORS.map((c) => (
             <button
               type="button"
               key={c}
-              className={`swatch ${nameColor === c ? "selected" : ""}`}
+              aria-label={`Колір імені ${c}`} aria-pressed={nameColor === c} className={`swatch ${nameColor === c ? "selected" : ""}`}
               style={{ backgroundColor: c }}
               onClick={() => setNameColor(c)}
             />
@@ -392,7 +545,7 @@ function ProfileTab({ user }: TabProps) {
           </button>
         </>
       )}
-      {error && <div className="auth-error">{error}</div>}
+      {error && <div className="auth-error" role="alert">{error}</div>}
       <button className="btn-primary" type="submit" disabled={saving}>
         {saving ? "Збереження…" : saved ? "Збережено ✓" : "Зберегти"}
       </button>
@@ -553,25 +706,11 @@ function AppearanceTab({ user }: TabProps) {
 }
 
 function ChatsTab() {
-  const [soundOn, setSoundOn] = useState(isSoundEnabled);
   const [enterSends, setEnterSendsState] = useState(isEnterSends);
-
-  function toggleSound() {
-    const next = !soundOn;
-    setSoundOn(next);
-    setSoundEnabled(next);
-    if (next) playNotificationSound();
-  }
 
   return (
     <div className="settings-panel">
-      <h2>Чати і сповіщення</h2>
-
-      <h3>Сповіщення</h3>
-      <label className="switch-row">
-        <span><Bell size={16} className="inline-icon" /> Звук при новому повідомленні</span>
-        <input type="checkbox" checked={soundOn} onChange={toggleSound} />
-      </label>
+      <h2>Налаштування чатів</h2>
 
       <h3>Надсилання</h3>
       <label className="switch-row">
@@ -594,7 +733,8 @@ function ChatsTab() {
       <h3>Керування чатами</h3>
       <p className="settings-hint">
         Утримуй чат у списку (на ПК — права кнопка миші), щоб закріпити його, відправити в архів або видалити. Архів
-        ховається над списком — потягни список вниз, щоб його відкрити. «Збережене» знайдеш у меню ☰.
+        ховається над списком — потягни список вниз, щоб його відкрити. «Збережене» знайдеш у меню ☰. Чати можна
+        зібрати у вкладки в розділі «Папки для чатів».
       </p>
     </div>
   );
@@ -634,7 +774,7 @@ function PrivacyTab({ user }: TabProps) {
         />
       </label>
       <p className="settings-hint">Замість точного часу співрозмовники бачитимуть «був(ла) нещодавно».</p>
-      {error && <div className="auth-error">{error}</div>}
+      {error && <div className="auth-error" role="alert">{error}</div>}
 
       <BlockedUsers user={user} />
 
@@ -732,7 +872,7 @@ function ChatLockSettings({ user }: TabProps) {
           : "Пароль ще не задано — з'явиться, коли вперше заблокуєш чи приховаєш чат."}
       </p>
       {note && <div className="auth-success">{note}</div>}
-      {error && <div className="auth-error">{error}</div>}
+      {error && <div className="auth-error" role="alert">{error}</div>}
 
       <div className="phone-section-actions">
         <button
@@ -774,7 +914,7 @@ function ChatLockSettings({ user }: TabProps) {
 
       {gate && !unlocked && (
         <div className="modal-overlay" onClick={() => setGate(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" role="dialog" aria-modal="true" aria-label="Розблокувати чати" onClick={(e) => e.stopPropagation()}>
             <LockPrompt onCancel={() => setGate(null)} />
           </div>
         </div>
@@ -865,7 +1005,7 @@ function WalletTab({ user }: TabProps) {
 
         {recipient ? (
           <div className="transfer-recipient-chip">
-            <Avatar name={recipient.displayName} color={recipient.avatarColor} photoUrl={recipient.avatarUrl} size={32} isPremium={recipient.isPremium} />
+            <Avatar name={recipient.displayName} color={recipient.avatarColor} photoUrl={recipient.avatarUrl} size={32} isPremium={recipient.isPremium} tier={recipient.premiumTier} />
             <div>
               <div className="chat-name">{recipient.displayName}</div>
               <div className="chat-list-item-bottom">@{recipient.username}</div>
@@ -901,7 +1041,7 @@ function WalletTab({ user }: TabProps) {
                   setResults([]);
                 }}
               >
-                <Avatar name={u.displayName} color={u.avatarColor} photoUrl={u.avatarUrl} isPremium={u.isPremium} />
+                <Avatar name={u.displayName} color={u.avatarColor} photoUrl={u.avatarUrl} isPremium={u.isPremium} tier={u.premiumTier} />
                 <div className="chat-list-item-body">
                   <div className="chat-list-item-top">
                     <span className="chat-name">{u.displayName}</span>
@@ -939,8 +1079,8 @@ function WalletTab({ user }: TabProps) {
           Повідомлення (необов'язково)
           <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="За каву ☕" maxLength={120} />
         </label>
-        {error && <div className="auth-error">{error}</div>}
-        {success && <div className="auth-success">{success}</div>}
+        {error && <div className="auth-error" role="alert">{error}</div>}
+        {success && <div className="auth-success" role="status">{success}</div>}
         <button className="btn-primary" type="submit" disabled={sending || !recipient}>
           {sending ? "Надсилання…" : "Переказати"}
         </button>
@@ -1009,51 +1149,125 @@ function PremiumTab({ user }: TabProps) {
     }
   }
 
-  const bestValueId = PREMIUM_PLANS[PREMIUM_PLANS.length - 1]?.id;
-  const planIcons: Record<string, string> = { "1m": "🚀", "6m": "💎", "12m": "👑" };
+  const [tier, setTier] = useState<PremiumTier>(user.premiumTier ?? "premium");
+  const plans = PLANS_BY_TIER[tier];
+  const limits = TIER_LIMITS[tier];
+  const free = TIER_LIMITS.free;
+  const bestValueId = plans[plans.length - 1]?.id;
+  const planIcons = ["🚀", "💎", "👑"];
+  const basePlan = plans[0];
+  const perMonth = (plan: PremiumPlan) => Math.round(plan.price / (plan.days / 30));
+  const saving = (plan: PremiumPlan) =>
+    basePlan ? Math.round((1 - perMonth(plan) / perMonth(basePlan)) * 100) : 0;
+  // a lower tier can't be bought over an active higher one (also guards the
+  // Аксіома flow, where the card is charged before the tier is written)
+  const downgrade = !!user.premiumTier && TIER_RANK[user.premiumTier] > TIER_RANK[tier];
+  const buyLabel = downgrade
+    ? `Активний ${TIER_META[user.premiumTier!].label}`
+    : user.premiumTier === tier
+      ? "Продовжити"
+      : user.premiumTier
+        ? `Перейти на ${TIER_META[tier].label}`
+        : "Оформити";
+
+  const baseFeatures = [
+    { icon: Star, title: "Золота рамка й зірка", sub: "Тебе видно в кожному чаті" },
+    { icon: Palette, title: "5 акцентних кольорів", sub: "Замість одного" },
+    { icon: ImageIcon, title: "Преміум-фони чату", sub: "Захід, океан, ліс" },
+    { icon: Smile, title: "Емодзі-статус", sub: "Біля імені + текст статусу" },
+    { icon: Sparkles, title: "Колір імені й банер профілю", sub: "Градієнтний банер" },
+    { icon: Film, title: "GIF-аватарка", sub: "Анімована" },
+    { icon: Brush, title: "6 кольорів аватара", sub: "Ексклюзивні" },
+    { icon: MessageCircle, title: "14 ексклюзивних реакцій", sub: "Недоступні безкоштовним" },
+  ];
+  const limitFeatures = [
+    { icon: Pin, title: `До ${limits.pins} закріплених чатів`, sub: `У безкоштовних — ${free.pins}` },
+    { icon: FolderOpen, title: `До ${limits.folders} папок`, sub: `У безкоштовних — ${free.folders}` },
+    { icon: MessageCircle, title: `До ${limits.reactions} реакцій на повідомлення`, sub: `Замість ${free.reactions}` },
+    { icon: PenLine, title: `«Про себе» до ${limits.bio} символів`, sub: `Замість ${free.bio}` },
+  ];
+  const meta = TIER_META[tier];
+  const features =
+    tier === "premium"
+      ? [...baseFeatures, ...limitFeatures]
+      : [
+          { icon: Gem, title: "Діамантова рамка й значок 💎", sub: "Відрізняє Макс від звичайного преміуму" },
+          { icon: Crown, title: "Усе з Преміуму", sub: "Кольори, фони, статус, GIF-аватарка, банер" },
+          ...limitFeatures,
+        ];
 
   return (
     <div className="settings-panel">
-      <div className="premium-hero">
-        <div className="premium-hero-crown">👑</div>
-        <h2>100 ГРАМ Преміум</h2>
-        <p>Виділяйся, отримуй бонуси і підтримуй розробку застосунку</p>
+      <div className={`premium-hero premium-hero-${tier}`}>
+        <div className="premium-hero-crown">{tier === "premium" ? "👑" : meta.icon}</div>
+        <h2>100 ГРАМ {TIER_META[tier].label}</h2>
+        <p>{meta.blurb}</p>
+      </div>
+
+      <div className="tier-cards" role="tablist" aria-label="Рівень підписки">
+        {(Object.keys(TIER_META) as PremiumTier[]).map((t) => (
+          <button
+            key={t}
+            type="button"
+            role="tab"
+            aria-selected={tier === t}
+            className={`plan-card tier-card tier-card-${t} ${tier === t ? "selected" : ""}`}
+            onClick={() => setTier(t)}
+          >
+            {user.premiumTier === t && <div className="plan-badge">Активний</div>}
+            <div className="plan-icon">{TIER_META[t].icon}</div>
+            <div className="plan-label">{TIER_META[t].label}</div>
+            <div className="plan-meta">від {PLANS_BY_TIER[t][0].price} 🥃/міс</div>
+          </button>
+        ))}
       </div>
 
       <ul className="premium-features">
-        <li>⭐ Золота рамка й зірка на аватарці — тебе видно в кожному чаті</li>
-        <li>🎨 5 акцентних кольорів інтерфейсу замість одного</li>
-        <li>🌅 Преміум-фони чату: захід, океан, ліс</li>
-        <li>📌 До {PREMIUM_PIN_LIMIT} закріплених чатів (у безкоштовних — {FREE_PIN_LIMIT})</li>
-        <li>😎 Емодзі-статус біля імені й текст статусу</li>
-        <li>🌈 Колір імені та градієнтний банер профілю</li>
-        <li>🎞 Анімована GIF-аватарка</li>
-        <li>💬 Реакції на повідомлення: 14 ексклюзивних і до {PREMIUM_REACTIONS_PER_MESSAGE} на повідомлення (замість {FREE_REACTIONS_PER_MESSAGE})</li>
-        <li>🖍 6 ексклюзивних кольорів аватара</li>
-        <li>✍️ «Про себе» до {PREMIUM_BIO_LIMIT} символів (замість {FREE_BIO_LIMIT})</li>
+        {features.map(({ icon: Icon, title, sub }) => (
+          <li key={title}>
+            <span className="premium-feature-icon"><Icon size={18} /></span>
+            <span className="premium-feature-text">
+              <b>{title}</b>
+              <small>{sub}</small>
+            </span>
+          </li>
+        ))}
       </ul>
 
       {user.isPremium && user.premiumUntil && (
         <div className="premium-chip premium-chip-active">
-          👑 Активний до {new Date(user.premiumUntil).toLocaleDateString("uk-UA")}
+          {TIER_META[user.premiumTier ?? "premium"].icon} {TIER_META[user.premiumTier ?? "premium"].label} активний до{" "}
+          {new Date(user.premiumUntil).toLocaleDateString("uk-UA")}
         </div>
       )}
-      {error && <div className="auth-error">{error}</div>}
-      {success && <div className="auth-success">{success}</div>}
+      {error && <div className="auth-error" role="alert">{error}</div>}
+      {success && <div className="auth-success" role="status">{success}</div>}
 
       <div className="premium-plans">
-        {PREMIUM_PLANS.map((plan) => (
+        {plans.map((plan, i) => (
           <div className={`plan-card ${plan.id === bestValueId ? "best-value" : ""}`} key={plan.id}>
             {plan.id === bestValueId && <div className="plan-badge">Найвигідніше</div>}
-            <div className="plan-icon">{planIcons[plan.id] ?? "⭐"}</div>
+            <div className="plan-icon">{planIcons[i] ?? "⭐"}</div>
             <div className="plan-label">{plan.label}</div>
             <div className="plan-price">{plan.price} 🥃</div>
-            <button className="btn-primary" disabled={!!buying} onClick={() => buy(plan)}>
-              {buying === plan.id ? "Оформлення…" : "Оформити за ГРАМи"}
+            <div className="plan-meta">
+              {plan.days > 30 ? (
+                <>
+                  {perMonth(plan)} 🥃/міс <span className="plan-save">−{saving(plan)}%</span>
+                </>
+              ) : (
+                "за місяць"
+              )}
+            </div>
+            <button className="btn-primary" disabled={!!buying || downgrade} onClick={() => buy(plan)}>
+              {buying === plan.id ? "Оформлення…" : buyLabel}
             </button>
           </div>
         ))}
       </div>
+      {user.premiumTier === "premium" && tier === "max" && (
+        <p className="settings-hint">Перехід на Макс діє одразу, а залишок Преміуму додається до терміну.</p>
+      )}
     </div>
   );
 }
@@ -1150,7 +1364,7 @@ function PhoneSection({ user }: TabProps) {
               ? "Номер можна просто зберегти, а можна підтвердити SMS-кодом — тоді працює вхід за номером."
               : "За номером тебе зможуть знайти друзі."}
           </p>
-          {error && <div className="auth-error">{error}</div>}
+          {error && <div className="auth-error" role="alert">{error}</div>}
           <div className="phone-section-actions">
             <button type="button" className="btn-primary" onClick={saveUnverified} disabled={busy || !digits}>
               Зберегти
@@ -1175,7 +1389,7 @@ function PhoneSection({ user }: TabProps) {
               <span className={verified ? "phone-badge ok" : "phone-badge"}>{verified ? "✓ підтверджено" : "не підтверджено"}</span>
             )}
           </div>
-          {error && <div className="auth-error">{error}</div>}
+          {error && <div className="auth-error" role="alert">{error}</div>}
           <div className="phone-section-actions">
             {SMS_ENABLED && !verified && (
               <button type="button" className="btn-primary" onClick={sendCode} disabled={busy}>
@@ -1196,9 +1410,81 @@ function PhoneSection({ user }: TabProps) {
   );
 }
 
+function ReportsTab() {
+  const [reports, setReports] = useState<Report[] | null>(null);
+  const [names, setNames] = useState<Record<string, string>>({});
+  const [muted, setMuted] = useState<Record<string, boolean>>({});
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    listOpenReports()
+      .then(async (list) => {
+        const uids = [...new Set(list.flatMap((r) => [r.reporterUid, r.targetUid]))];
+        const profiles = await Promise.all(uids.map((u) => getUserProfile(u).catch(() => null)));
+        if (cancelled) return;
+        setNames(Object.fromEntries(uids.map((u, i) => [u, profiles[i] ? `${profiles[i]!.displayName} (@${profiles[i]!.username})` : u])));
+        setMuted(Object.fromEntries(uids.map((u, i) => [u, !!profiles[i]?.mutedGlobally])));
+        setReports(list);
+      })
+      .catch(() => !cancelled && setError("Не вдалося завантажити скарги"));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function close(id: string) {
+    setError(null);
+    try {
+      await closeReport(id);
+      setReports((prev) => prev?.filter((r) => r.id !== id) ?? prev);
+    } catch {
+      setError("Не вдалося закрити скаргу");
+    }
+  }
+
+  async function mute(uid: string) {
+    setError(null);
+    try {
+      await setGlobalMute(uid, true);
+      setMuted((prev) => ({ ...prev, [uid]: true }));
+    } catch {
+      setError("Не вдалося замутити");
+    }
+  }
+
+  return (
+    <div className="settings-panel">
+      <h2>🚩 Скарги</h2>
+      {error && <div className="auth-error" role="alert">{error}</div>}
+      {!reports && !error && <p className="settings-hint">Завантаження…</p>}
+      {reports && reports.length === 0 && <p className="settings-hint">Відкритих скарг немає 🎉</p>}
+      {reports?.map((r) => (
+        <div className="report-item" key={r.id}>
+          <div>
+            <b>{REPORT_REASON_LABELS[r.reason]}</b> · на {names[r.targetUid] ?? r.targetUid}
+          </div>
+          <div className="settings-hint">
+            від {names[r.reporterUid] ?? r.reporterUid} · {new Date(r.createdAt).toLocaleString("uk-UA")}
+          </div>
+          {r.messageText && <blockquote className="report-snapshot">{r.messageText}</blockquote>}
+          {r.comment && <div>💬 {r.comment}</div>}
+          <div className="report-item-actions">
+            <button type="button" className="btn-ghost" onClick={() => close(r.id)}>
+              Закрити
+            </button>
+            <button type="button" className="btn-ghost" disabled={muted[r.targetUid]} onClick={() => mute(r.targetUid)}>
+              {muted[r.targetUid] ? "🔇 Замучено" : "🔇 Замутити глобально"}
+            </button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function AccountTab({ user }: TabProps) {
   const { logout } = useAuth();
-  const navigate = useNavigate();
   const email = getCurrentEmail();
   const isMeSiteAdmin = isSiteAdmin(user.username);
 
@@ -1213,24 +1499,10 @@ function AccountTab({ user }: TabProps) {
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const [startingSupport, setStartingSupport] = useState(false);
-  const [supportError, setSupportError] = useState<string | null>(null);
+  const support = useSupportChat(user);
 
   const [showAdminBadge, setShowAdminBadge] = useState(!!user.showAdminBadge);
   const [savingAdminBadge, setSavingAdminBadge] = useState(false);
-
-  async function openSupport() {
-    setSupportError(null);
-    setStartingSupport(true);
-    try {
-      const chatId = await startDirectChat(user, SITE_ADMIN_USERNAME);
-      navigate(`/chat/${chatId}`);
-    } catch (err) {
-      setSupportError(err instanceof DataError ? err.message : "Не вдалося відкрити підтримку");
-    } finally {
-      setStartingSupport(false);
-    }
-  }
 
   async function toggleAdminBadge() {
     const next = !showAdminBadge;
@@ -1293,10 +1565,10 @@ function AccountTab({ user }: TabProps) {
 
       {!isMeSiteAdmin && (
         <div>
-          <button className="btn-ghost" type="button" onClick={openSupport} disabled={startingSupport}>
-            {startingSupport ? "Відкриття…" : "🆘 Підтримка"}
+          <button className="btn-ghost" type="button" onClick={support.open} disabled={support.starting}>
+            {support.starting ? "Відкриття…" : "🆘 Підтримка"}
           </button>
-          {supportError && <div className="auth-error">{supportError}</div>}
+          {support.error && <div className="auth-error" role="alert">{support.error}</div>}
         </div>
       )}
 
@@ -1332,7 +1604,7 @@ function AccountTab({ user }: TabProps) {
               autoComplete="new-password"
             />
           </label>
-          {pwError && <div className="auth-error">{pwError}</div>}
+          {pwError && <div className="auth-error" role="alert">{pwError}</div>}
           <button className="btn-primary" type="submit" disabled={pwSaving || !currentPassword || !newPassword}>
             {pwSaving ? "Збереження…" : pwSaved ? "Пароль змінено ✓" : "Змінити пароль"}
           </button>
@@ -1359,7 +1631,7 @@ function AccountTab({ user }: TabProps) {
                 autoComplete="current-password"
               />
             </label>
-            {deleteError && <div className="auth-error">{deleteError}</div>}
+            {deleteError && <div className="auth-error" role="alert">{deleteError}</div>}
             <div style={{ display: "flex", gap: 10 }}>
               <button className="btn-danger" type="submit" disabled={deleting || !deletePassword}>
                 {deleting ? "Видалення…" : "Так, видалити назавжди"}
